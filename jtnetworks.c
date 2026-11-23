@@ -2890,6 +2890,7 @@ struct App {
     int scan_pending;
 
     double t0;
+    double last_anim_step;   /* monotonic time of the last frame step */
     double last_draw;
     double pointer_x;
     double pointer_y;
@@ -4663,12 +4664,26 @@ static int build_base_cache(App *a, int w, int h)
     return 1;
 }
 
+static void ui_step(Ui *u, double dt);
+
 static void frame_done(void *data, struct wl_callback *cb, uint32_t time)
 {
     (void)time;
     App *a = data;
+    if (a->frame_cb == cb) a->frame_cb = NULL;
     wl_callback_destroy(cb);
-    a->frame_cb = NULL;
+
+    /* Advance all eased/decorative clocks on the compositor's presentation
+     * clock. A clamped monotonic delta keeps motion smooth even when a frame
+     * is delayed by input or a slow draw. */
+    double now = mono_sec();
+    double dt = now - a->last_anim_step;
+    a->last_anim_step = now;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.12) dt = 0.12;
+    a->ui.t = now - a->t0;
+    ui_step(&a->ui, dt);
+    a->ui.deco_t += dt;
 }
 
 static const struct wl_callback_listener frame_listener = {
@@ -7295,20 +7310,13 @@ int main(int argc, char **argv)
     ctl_start(&a);
 
     a.t0 = mono_sec();
+    a.last_anim_step = a.t0;
     a.last_draw = 0.0;
     mark_dirty(&a);
-    double last = a.t0;
     int prev_animating = 0;
 
     while (!a.quit && !g_signal_quit) {
         double now = mono_sec();
-        double dt = now - last;
-        if (dt > 0.12) dt = 0.12;
-        if (dt < 0.0) dt = 0.0;
-        last = now;
-
-        a.ui.t = now - a.t0;
-        ui_step(&a.ui, dt);
 
         if (a.ui.wifi_msg[0] && a.ui.t - a.ui.wifi_msg_t >= 4.0) {
             a.ui.wifi_msg[0] = 0;
@@ -7368,10 +7376,9 @@ int main(int argc, char **argv)
             mark_dirty(&a);
         prev_animating = animating;
 
-        /* Ambient decoration always moves.  Tab crossfades run at
-         * TAB_FPS; other transitions and idle ambient motion are slower. */
-        a.ui.deco_t += dt;
-
+        /* Ambient decoration and eased values are advanced in frame_done(),
+         * on the compositor's frame clock.  Tab crossfades run at TAB_FPS;
+         * other transitions and idle ambient motion are slower. */
         double interval;
         if (scroll_animating || tab_animating)
             interval = 1.0 / TAB_FPS;
