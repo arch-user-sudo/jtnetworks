@@ -5060,7 +5060,7 @@ static void wifi_connect_cb(GObject *source, GAsyncResult *result,
     if (ac_uuid && ac_uuid[0])
         snprintf(op->uuid, sizeof op->uuid, "%s", ac_uuid);
 
-    op->ac = g_object_ref(ac);
+    op->ac = ac;
     op->state_id = g_signal_connect(ac, "notify::state",
                                     G_CALLBACK(wifi_connect_state_cb), op);
     op->timeout_id = g_timeout_add_seconds(30, wifi_connect_timeout_cb, op);
@@ -5325,7 +5325,7 @@ static void wifi_activate_cb(GObject *source, GAsyncResult *result,
     }
     g_clear_error(&err);
 
-    op->ac = g_object_ref(ac);
+    op->ac = ac;
     op->state_id = g_signal_connect(ac, "notify::state",
                                     G_CALLBACK(wifi_action_state_cb), op);
     op->timeout_id = g_timeout_add_seconds(30, wifi_action_timeout_cb, op);
