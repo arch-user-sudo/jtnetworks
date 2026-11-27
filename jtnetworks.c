@@ -6,7 +6,9 @@
  *   make
  *   ./jtnetworks
  *   ./jtnetworks '#748382'   (optional accent override)
+ *   ./jtnetworks rainbow    (cycle accent colours, or --rainbow)
  *   ./jtnetworksctl accent '#748382'   (change accent while running)
+ *   ./jtnetworksctl rainbow [on|off|toggle]   (toggle if omitted)
  *
  * Controls:
  *   Tab / Left / Right   switch between Wi-Fi and Bluetooth
@@ -79,13 +81,14 @@
 #define BLUEZ_MANAGED_OBJECTS_TYPE "(a{oa{sa{sv}}})"
 #define BT_STATE_TIMEOUT_MS        2000
 #define BT_ACTION_TIMEOUT_MS       30000
+#define BT_CONNECT_TIMEOUT_MS      60000
 #define BT_PAIR_TIMEOUT_MS         120000
 #define BT_SET_TIMEOUT_MS          5000
 #define BT_STOP_TIMEOUT_MS         1500
 #define WIFI_SCAN_ANIM_MIN_SECONDS 2.0
 
 /* In-flight Bluetooth operations, tracked like the libnm async ops. */
-enum { BT_OP_POWER = 20, BT_OP_TRUST };
+enum { BT_OP_POWER = 20 };
 
 /* ------------------------------------------------------------------ */
 /*  Look & feel                                                        */
@@ -178,6 +181,11 @@ static unsigned accent_rgb = 0xE8A03C;
 static unsigned accent_hi_rgb = 0xF2B25C;
 static unsigned accent_lo_rgb = 0xCE8A2F;
 static unsigned on_accent_rgb = 0x14100A;
+/* Rainbow mode cycles the accent; the base colour is restored when it is
+ * switched off so an explicit accent is never lost. */
+static unsigned accent_base_rgb = 0xE8A03C;
+static int rainbow_mode = 0;
+static double rainbow_start = 0.0;
 #define C_ACCENT    accent_rgb
 #define C_ACCENT_HI accent_hi_rgb
 #define C_ACCENT_LO accent_lo_rgb
@@ -313,7 +321,32 @@ static unsigned accent_mix(unsigned rgb, unsigned toward, double amount)
     return ((unsigned)r << 16) | ((unsigned)g << 8) | (unsigned)b;
 }
 
-static void accent_set(unsigned rgb)
+/* One full hue wheel every eight seconds, rendered as a saturated RGB
+ * triple.  t is seconds since rainbow mode was switched on. */
+static unsigned rainbow_color(double t)
+{
+    double phase = fmod(t, 8.0);
+    if (phase < 0.0)
+        phase += 8.0;
+    double h = phase * 0.75;
+    int i = (int)h;
+    double f = h - i;
+    double q = 1.0 - f;
+    double r = 0.0, g = 0.0, b = 0.0;
+    switch (i) {
+    case 0: r = 1.0; g = f;   b = 0.0; break;
+    case 1: r = q;   g = 1.0; b = 0.0; break;
+    case 2: r = 0.0; g = 1.0; b = f;   break;
+    case 3: r = 0.0; g = q;   b = 1.0; break;
+    case 4: r = f;   g = 0.0; b = 1.0; break;
+    default:r = 1.0; g = 0.0; b = q;   break;
+    }
+    return ((unsigned)lround(r * 255.0) << 16) |
+           ((unsigned)lround(g * 255.0) << 8) |
+           (unsigned)lround(b * 255.0);
+}
+
+static void accent_apply(unsigned rgb)
 {
     accent_rgb = rgb;
     accent_hi_rgb = accent_mix(rgb, 0xFFFFFF, 0.16);
@@ -321,13 +354,57 @@ static void accent_set(unsigned rgb)
     on_accent_rgb = accent_ink(rgb);
 }
 
+static void accent_set(unsigned rgb)
+{
+    rainbow_mode = 0;   /* an explicit colour takes over */
+    accent_base_rgb = rgb;
+    accent_apply(rgb);
+}
+
+static void rainbow_set(int on, double t)
+{
+    int was_on = rainbow_mode;
+    rainbow_mode = on ? 1 : 0;
+    if (rainbow_mode) {
+        if (!was_on) {
+            rainbow_start = t;
+            accent_apply(rainbow_color(0.0));
+        }
+    } else if (was_on) {
+        accent_apply(accent_base_rgb);
+    }
+}
+
+/* Returns 1 only when the quantized hue actually changed, so the cached UI is
+ * not rebuilt on frames where the displayed RGB is identical. */
+static int accent_tick(double t)
+{
+    if (!rainbow_mode)
+        return 0;
+    unsigned rgb = rainbow_color(t - rainbow_start);
+    if (rgb == accent_rgb)
+        return 0;
+    accent_apply(rgb);
+    return 1;
+}
+
 /* Remove a leading '#RRGGBB' (or '#RRGGBB' with quotes removed by the shell),
- * a bare leading RRGGBB, or an explicit --accent COLOR from argv. */
+ * a bare leading RRGGBB, an explicit --accent COLOR, or a rainbow flag from
+ * argv. */
 static int accent_cli(int *argc, char **argv)
 {
     for (int i = 1; i < *argc; i++) {
         const char *value = NULL;
         int consumed = 0;
+
+        if (!strcmp(argv[i], "--rainbow") || !strcmp(argv[i], "rainbow")) {
+            rainbow_set(1, mono_sec());
+            for (int j = i; j + 1 < *argc; j++)
+                argv[j] = argv[j + 1];
+            (*argc)--;
+            i--;
+            continue;
+        }
 
         if (!strcmp(argv[i], "--accent")) {
             if (i + 1 >= *argc) {
@@ -565,6 +642,7 @@ typedef struct BtOp BtOp;
 typedef struct {
     char name[96];
     char mac[24];
+    char addr_type[16];     /* BlueZ AddressType: public / random */
     char path[128];         /* BlueZ Device1 object path */
     DevKind kind;
     int connected;
@@ -615,8 +693,10 @@ typedef struct {
     BtDev bt[MAX_BT];
     int bt_count;
     int bt_paired_total;
-    BtDev bt_found[MAX_BT_FOUND];   /* unpaired devices seen while scanning */
+    BtDev bt_found[MAX_BT_FOUND];   /* nearby, unconnected devices while scanning */
     int bt_found_count;
+    int bt_found_hold;              /* keep the snapshot during a BlueZ handoff */
+    double bt_found_hold_until;     /* short grace after the call returns */
     int bt_discovering;
     int bt_discovery_pending; /* our StartDiscovery call is still in flight */
     int bt_discovery_stopping; /* our StopDiscovery call is still in flight */
@@ -1672,8 +1752,9 @@ static void row_action_rect(int kind, double right, double y,
         *w = ROW_ACTION_FORGET_W;
         *x = right - ROW_ACTION_FORGET_W;
     } else if (kind == BT_ACTION_PAIR) {
-        /* A discovered row has only one action, so it sits flush right. */
-        *w = ROW_ACTION_DISCONNECT_W;
+        /* Nearby rows put CONNECT in the main slot and PAIR in the narrow
+         * right slot, matching Paired rows' CONNECT/FORGET layout. */
+        *w = ROW_ACTION_FORGET_W;
         *x = right - *w;
     } else {
         *w = ROW_ACTION_DISCONNECT_W;
@@ -1927,6 +2008,8 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
             double ay = y + ROW_ACTION_Y_OFF;
             double ax, aw;
             if (found) {
+                row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
+                paint_row_action(cr, u, i, BT_ACTION_CONNECT, ax, ay, aw);
                 row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_PAIR, ax, ay, aw);
             } else {
@@ -2925,6 +3008,7 @@ struct App {
     GDBusMethodInvocation *bt_agent_invocation; /* held while dialog is open */
     char bt_agent_path[128];
     double bt_poll_at;          /* periodic refresh while scanning */
+    double bt_refresh_at;       /* coalesced refresh after BlueZ signals */
 
     int ctl_fd;
     int ctl_client_fd;
@@ -3106,7 +3190,10 @@ struct BtOp {
     int kind;               /* BT_ACTION_* or BT_OP_POWER */
     char name[96];
     char mac[24];
+    char addr_type[16];
     char path[128];
+    char adapter_path[128];
+    int from_found;
     int on;
 };
 
@@ -3138,15 +3225,6 @@ static void bt_set_property(GDBusConnection *bus, GCancellable *cancel,
                            g_variant_new("(ssv)", iface, prop, value),
                            NULL, G_DBUS_CALL_FLAGS_NONE,
                            BT_SET_TIMEOUT_MS, cancel, cb, data);
-}
-
-static void bt_trust_path(GDBusConnection *bus, GCancellable *cancel,
-                          const char *path, GAsyncReadyCallback cb,
-                          gpointer data)
-{
-    bt_set_property(bus, cancel, path, BLUEZ_DEVICE_IFACE, "Trusted",
-                    g_variant_new_boolean(TRUE),
-                    cb ? cb : bt_ignore_cb, data);
 }
 
 static DevKind guess_kind(const char *name)
@@ -3236,6 +3314,29 @@ static const char *bt_device_name(const char *name, const char *alias,
     return "Nearby device";
 }
 
+/* BlueZ can expose the same physical device twice (for example a BR/EDR
+ * bonded record and a fresh LE discovery record). Collapse those by MAC so a
+ * search does not show one device as both Paired and Nearby. */
+static int bt_dev_index(const BtDev *arr, int count, const char *mac)
+{
+    if (!mac || !mac[0])
+        return -1;
+    for (int i = 0; i < count; i++)
+        if (!g_ascii_strcasecmp(arr[i].mac, mac))
+            return i;
+    return -1;
+}
+
+static void bt_dev_drop(BtDev *arr, int *count, int idx)
+{
+    if (idx < 0 || idx >= *count)
+        return;
+    memmove(&arr[idx], &arr[idx + 1],
+            sizeof(BtDev) * (size_t)(*count - idx - 1));
+    memset(&arr[*count - 1], 0, sizeof(BtDev));
+    (*count)--;
+}
+
 /* GetManagedObjects gives us the adapter and every device in one D-Bus
  * round trip, replacing the old bluetoothctl show/devices parsing. */
 static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
@@ -3296,39 +3397,64 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
                 if (slash && slash[1])
                     snprintf(adapter_id, sizeof adapter_id, "%s", slash + 1);
             } else if (!g_strcmp0(iface, BLUEZ_DEVICE_IFACE)) {
-                gboolean paired = FALSE, connected = FALSE, trusted = FALSE;
-                const char *addr = NULL, *name = NULL, *dev_alias = NULL;
+                gboolean paired = FALSE, bonded = FALSE;
+                gboolean connected = FALSE, trusted = FALSE;
+                const char *addr = NULL, *addr_type = NULL;
+                const char *name = NULL, *dev_alias = NULL;
                 const char *icon = NULL;
                 g_variant_lookup(props, "Paired", "b", &paired);
+                g_variant_lookup(props, "Bonded", "b", &bonded);
                 g_variant_lookup(props, "Connected", "b", &connected);
                 g_variant_lookup(props, "Trusted", "b", &trusted);
                 g_variant_lookup(props, "Address", "&s", &addr);
+                g_variant_lookup(props, "AddressType", "&s", &addr_type);
                 g_variant_lookup(props, "Name", "&s", &name);
                 g_variant_lookup(props, "Alias", "&s", &dev_alias);
                 g_variant_lookup(props, "Icon", "&s", &icon);
                 if (addr && addr[0]) {
                     const char *shown =
                         bt_device_name(name, dev_alias, addr, icon);
-                    if (paired) {
-                        total++;
-                        if (tc < MAX_BT) {
-                            BtDev *d = &tmp[tc++];
-                            snprintf(d->name, sizeof d->name, "%s", shown);
-                            snprintf(d->mac, sizeof d->mac, "%s", addr);
-                            snprintf(d->path, sizeof d->path, "%s", path);
-                            d->kind = guess_kind(d->name);
-                            if (d->kind == DEV_GENERIC)
-                                d->kind = guess_kind_icon(icon);
-                            d->connected = connected ? 1 : 0;
-                            d->trusted = trusted ? 1 : 0;
+                    /* Some LE peripherals connect without ever becoming
+                     * Paired. Keep those rows too; otherwise a connected
+                     * device disappears once discovery stops. */
+                    if (paired || bonded || connected) {
+                        int idx = bt_dev_index(tmp, tc, addr);
+                        if (idx >= 0) {
+                            /* Same device via another BlueZ bearer/path: keep
+                             * one row and merge the useful state. */
+                            tmp[idx].connected |= connected ? 1 : 0;
+                            tmp[idx].trusted |= trusted ? 1 : 0;
+                        } else {
+                            total++;
+                            if (tc < MAX_BT) {
+                                BtDev *d = &tmp[tc++];
+                                snprintf(d->name, sizeof d->name, "%s", shown);
+                                snprintf(d->mac, sizeof d->mac, "%s", addr);
+                                snprintf(d->addr_type, sizeof d->addr_type,
+                                         "%s", addr_type ? addr_type : "public");
+                                snprintf(d->path, sizeof d->path, "%s", path);
+                                d->kind = guess_kind(d->name);
+                                if (d->kind == DEV_GENERIC)
+                                    d->kind = guess_kind_icon(icon);
+                                d->connected = connected ? 1 : 0;
+                                d->trusted = trusted ? 1 : 0;
+                            }
                         }
-                    } else if (u->bt_discovering && fc < MAX_BT_FOUND) {
-                        /* While discovery is active, keep the unpaired
-                         * devices BlueZ has seen so they can be offered
-                         * as PAIR rows. */
+                        /* Do not also offer it as a Nearby duplicate. */
+                        int f = bt_dev_index(found, fc, addr);
+                        if (f >= 0)
+                            bt_dev_drop(found, &fc, f);
+                    } else if (u->bt_discovering && fc < MAX_BT_FOUND &&
+                               bt_dev_index(tmp, tc, addr) < 0 &&
+                               bt_dev_index(found, fc, addr) < 0) {
+                        /* While discovery is active, keep the unpaired,
+                         * unconnected devices BlueZ has seen so they can
+                         * be offered as CONNECT / PAIR rows. */
                         BtDev *d = &found[fc++];
                         snprintf(d->name, sizeof d->name, "%s", shown);
                         snprintf(d->mac, sizeof d->mac, "%s", addr);
+                        snprintf(d->addr_type, sizeof d->addr_type,
+                                 "%s", addr_type ? addr_type : "public");
                         snprintf(d->path, sizeof d->path, "%s", path);
                         d->kind = guess_kind(d->name);
                         if (d->kind == DEV_GENERIC)
@@ -3359,22 +3485,19 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
     snprintf(u->bt_adapter_path, sizeof u->bt_adapter_path, "%s",
              adapter_path);
 
-    /* A device that connects without going through this panel should
-     * still become trusted. Screenshot mode never mutates state. */
-    if (u->allow_mutation && u->bt_on) {
-        for (int i = 0; i < tc; i++) {
-            if (!tmp[i].connected || tmp[i].trusted)
-                continue;
-            bt_trust_path(bus, cancel, tmp[i].path, NULL, NULL);
-            tmp[i].trusted = 1;
-        }
-    }
-
     memcpy(u->bt, tmp, sizeof(BtDev) * (size_t)tc);
     u->bt_count = tc;
     u->bt_paired_total = total;
 
-    if (u->bt_discovering) {
+    if (u->bt_found_hold || mono_sec() < u->bt_found_hold_until) {
+        /* A Nearby action may have stopped discovery and BlueZ may already
+         * have removed the temporary random-address object. Keep the row
+         * snapshot until the method call finishes, but drop anything that
+         * has since become a real paired/connected row. */
+        for (int i = u->bt_found_count - 1; i >= 0; i--)
+            if (bt_dev_index(tmp, tc, u->bt_found[i].mac) >= 0)
+                bt_dev_drop(u->bt_found, &u->bt_found_count, i);
+    } else if (u->bt_discovering) {
         memcpy(u->bt_found, found, sizeof(BtDev) * (size_t)fc);
         u->bt_found_count = fc;
     } else {
@@ -3390,8 +3513,59 @@ static void sys_refresh(Ui *u, NMClient *nm, GDBusConnection *bus,
     read_bt(u, bus, cancel);
 }
 
+/* BLE devices emit a steady stream of RSSI/ManufacturerData changes while
+ * scanning. Only properties that can change a row or the adapter state need
+ * a full read, so ignore advertisement noise before it reaches the loop. */
+static int bt_property_matters(const char *iface, const char *prop)
+{
+    if (!prop)
+        return 0;
+    if (!g_strcmp0(iface, BLUEZ_ADAPTER_IFACE))
+        return !g_strcmp0(prop, "Powered") ||
+               !g_strcmp0(prop, "Discoverable") ||
+               !g_strcmp0(prop, "Discovering") ||
+               !g_strcmp0(prop, "Name") ||
+               !g_strcmp0(prop, "Alias");
+    if (!g_strcmp0(iface, BLUEZ_DEVICE_IFACE))
+        return !g_strcmp0(prop, "Paired") ||
+               !g_strcmp0(prop, "Bonded") ||
+               !g_strcmp0(prop, "Connected") ||
+               !g_strcmp0(prop, "Trusted") ||
+               !g_strcmp0(prop, "Address") ||
+               !g_strcmp0(prop, "Name") ||
+               !g_strcmp0(prop, "Alias") ||
+               !g_strcmp0(prop, "Icon");
+    return 0;
+}
+
+static int bt_params_matter(const char *signal, GVariant *params)
+{
+    if (!params)
+        return 0;
+    if (g_strcmp0(signal, "PropertiesChanged"))
+        return 1;   /* InterfacesAdded / InterfacesRemoved add or remove devices. */
+
+    const char *iface = NULL, *prop = NULL;
+    GVariantIter *changed = NULL, *invalidated = NULL;
+    GVariant *value = NULL;
+    int matters = 0;
+
+    g_variant_get(params, "(&sa{sv}as)", &iface, &changed, &invalidated);
+    while (!matters && g_variant_iter_next(changed, "{&sv}", &prop, &value)) {
+        matters = bt_property_matters(iface, prop);
+        g_variant_unref(value);
+    }
+    if (!matters)
+        matters = g_variant_iter_next(invalidated, "&s", &prop);
+    g_variant_iter_free(changed);
+    g_variant_iter_free(invalidated);
+    return matters;
+}
+
 /* BlueZ property/object signals keep the panel in sync with changes made
- * outside it, like libnm's signals do for Wi-Fi. */
+ * outside it, like libnm's signals do for Wi-Fi. A burst of changes schedules
+ * one refresh on the next loop step instead of a synchronous D-Bus read per
+ * signal. */
 static void bt_signal_cb(GDBusConnection *bus, const char *sender,
                          const char *path, const char *iface,
                          const char *signal, GVariant *params,
@@ -3399,7 +3573,6 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
 {
     (void)bus; (void)sender; (void)path; (void)iface;
     App *a = user_data;
-    (void)signal;
 
     if (!g_strcmp0(signal, "NameOwnerChanged") && params) {
         const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
@@ -3417,6 +3590,7 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
             a->discovery_gen++;
             a->discoverable_gen++;
             a->bt_poll_at = 0.0;
+            a->bt_refresh_at = 0.0;
             a->ui.bt_adapter_path[0] = 0;
             a->ui.bt_adapter_id[0] = 0;
             a->ui.bt_name[0] = 0;
@@ -3431,10 +3605,10 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
         bt_agent_register(a);
     }
 
-    read_bt(&a->ui, a->bt_bus, a->bt_cancel);
-    update_hover(a);
-    update_cursor(a);
-    mark_dirty(a);
+    if (!bt_params_matter(signal, params))
+        return;
+
+    a->bt_refresh_at = mono_sec() + 0.12;
 }
 
 static int bt_op_live(BtOp *op)
@@ -3447,6 +3621,10 @@ static void bt_op_detach(App *a)
     BtOp *op = a->bt_op;
     if (!op)
         return;
+    if (op->from_found) {
+        a->ui.bt_found_hold = 0;
+        a->ui.bt_found_hold_until = mono_sec() + 2.0;
+    }
     op->a = NULL;           /* the async callback frees the orphaned op */
     a->bt_op = NULL;
     if (a->bt_pending > 0)
@@ -3486,8 +3664,7 @@ static void bt_finish_op(BtOp *op, int ok, const char *detail)
         else if (kind == BT_ACTION_PAIR)
             snprintf(u->bt_msg, sizeof u->bt_msg, "Paired with %s", op->name);
         else
-            snprintf(u->bt_msg, sizeof u->bt_msg,
-                     "Connected to %s · trusted", op->name);
+            snprintf(u->bt_msg, sizeof u->bt_msg, "Connected to %s", op->name);
         u->bt_msg_t = u->t;
     } else {
         u->bt_msg_ok = 0;
@@ -3498,6 +3675,10 @@ static void bt_finish_op(BtOp *op, int ok, const char *detail)
 
     u->bt_action_kind = BT_ACTION_NONE;
     u->bt_action_row = -1;
+    if (op->from_found) {
+        u->bt_found_hold = 0;
+        u->bt_found_hold_until = mono_sec() + 2.0;
+    }
     a->resync_at = mono_sec() + (ok ? 0.35 : 1.0);
     update_hover(a);
     update_cursor(a);
@@ -3524,19 +3705,61 @@ static void bt_power_cb(GObject *source, GAsyncResult *result, gpointer data)
     bt_finish_op(op, !msg[0], msg[0] ? msg : NULL);
 }
 
-static void bt_trust_done_cb(GObject *source, GAsyncResult *result,
-                             gpointer data)
+static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
 {
     BtOp *op = data;
     if (!bt_op_live(op)) {
         g_free(op);
         return;
     }
-    bt_ignore_cb(source, result, NULL);
-    bt_finish_op(op, 1, NULL);
+    GError *err = NULL;
+    GVariant *reply = source ? g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err) : NULL;
+    char msg[256] = { 0 };
+    if (err && !(op->kind == BT_ACTION_PAIR &&
+                 strcasestr(err->message, "AlreadyExists")) &&
+                !(op->kind == BT_ACTION_CONNECT &&
+                  strcasestr(err->message, "AlreadyConnected")))
+        snprintf(msg, sizeof msg, "%s", err->message);
+    g_clear_error(&err);
+    if (reply)
+        g_variant_unref(reply);
+
+    /* BlueZ owns the connection lifecycle. The footer only reports what the
+     * method call returned; rows follow the later PropertiesChanged signals. */
+    bt_finish_op(op, !msg[0], msg[0] ? msg : NULL);
 }
 
-static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
+static void bt_launch_op(App *a, BtOp *op);
+static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
+                                 gpointer data);
+
+/* Nearby LE devices are often temporary D-Bus objects with random addresses.
+ * StopDiscovery can remove them before Device1.Connect/Pair arrives, while
+ * some adapters dislike connecting during an active scan. ConnectDevice takes
+ * the address and address type we captured from the advertisement and lets
+ * BlueZ create/reuse the object itself. */
+static void bt_start_connect_device(App *a, BtOp *op)
+{
+    GVariantBuilder props;
+    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&props, "{sv}", "Address",
+                          g_variant_new_string(op->mac));
+    g_variant_builder_add(&props, "{sv}", "AddressType",
+                          g_variant_new_string(op->addr_type[0] ?
+                                               op->addr_type : "public"));
+
+    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, op->adapter_path,
+                           BLUEZ_ADAPTER_IFACE, "ConnectDevice",
+                           g_variant_new("(a{sv})", &props),
+                           G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE,
+                           BT_CONNECT_TIMEOUT_MS, a->bt_cancel,
+                           bt_connect_device_cb, op);
+    g_variant_builder_clear(&props);
+}
+
+static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
+                                 gpointer data)
 {
     BtOp *op = data;
     if (!bt_op_live(op)) {
@@ -3549,27 +3772,42 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
     char msg[256] = { 0 };
     if (err)
         snprintf(msg, sizeof msg, "%s", err->message);
+
+    /* Older BlueZ builds may not expose the experimental ConnectDevice. */
+    if (err && (strcasestr(msg, "NotSupported") ||
+                strcasestr(msg, "UnknownMethod"))) {
+        g_clear_error(&err);
+        if (reply)
+            g_variant_unref(reply);
+        bt_launch_op(op->a, op);
+        return;
+    }
     g_clear_error(&err);
+    if (msg[0]) {
+        if (reply)
+            g_variant_unref(reply);
+        bt_finish_op(op, 0, msg);
+        return;
+    }
+
+    const char *path = NULL;
+    if (reply)
+        g_variant_get(reply, "(o)", &path);
+    if (path && path[0])
+        snprintf(op->path, sizeof op->path, "%s", path);
     if (reply)
         g_variant_unref(reply);
 
-    if (!msg[0] && op->kind == BT_ACTION_PAIR) {
-        /* Pairing creates the bond; connect immediately so the device is
-         * usable without a second click.  Ignore connect failures here —
-         * the row still shows as paired and CONNECT remains available. */
+    if (op->kind == BT_ACTION_PAIR) {
         g_dbus_connection_call(op->a->bt_bus, BLUEZ_SERVICE, op->path,
-                               BLUEZ_DEVICE_IFACE, "Connect", NULL, NULL,
-                               G_DBUS_CALL_FLAGS_NONE, BT_ACTION_TIMEOUT_MS,
-                               op->a->bt_cancel, bt_ignore_cb, NULL);
-    }
-    if (!msg[0] && (op->kind == BT_ACTION_CONNECT ||
-                    op->kind == BT_ACTION_PAIR)) {
-        /* A successful connection or pairing marks the device trusted. */
-        bt_trust_path(op->a->bt_bus, op->a->bt_cancel, op->path,
-                      bt_trust_done_cb, op);
+                               BLUEZ_DEVICE_IFACE, "Pair", NULL, NULL,
+                               G_DBUS_CALL_FLAGS_NONE, BT_PAIR_TIMEOUT_MS,
+                               op->a->bt_cancel, bt_action_cb, op);
         return;
     }
-    bt_finish_op(op, !msg[0], msg[0] ? msg : NULL);
+    /* ConnectDevice already established the ACL; BlueZ signals will turn the
+     * row into a real Paired/Connected entry. */
+    bt_finish_op(op, 1, NULL);
 }
 
 static void bt_cancel_op(App *a)
@@ -3778,6 +4016,8 @@ static void start_bt_discovery(App *a)
     u->bt_discovering = 1;
     u->bt_discovery_pending = 1;
     u->bt_discovery_stopping = 0;
+    u->bt_found_hold = 0;
+    u->bt_found_hold_until = 0.0;
     u->bt_found_count = 0;
     a->bt_poll_at = mono_sec() + 2.0;
 
@@ -3806,7 +4046,8 @@ static void stop_bt_discovery(App *a)
     u->bt_discovering = 0;
     u->bt_discovery_pending = 0;
     u->bt_discovery_stopping = 1;
-    u->bt_found_count = 0;
+    if (!u->bt_found_hold)
+        u->bt_found_count = 0;
     a->bt_poll_at = 0.0;
 
     if (a->bt_bus && u->bt_adapter_path[0] && u->allow_mutation) {
@@ -3868,6 +4109,40 @@ static void toggle_bt_discovery(App *a)
         start_bt_discovery(a);
 }
 
+/* Send the one-shot D-Bus method for a user action. BlueZ drives the rest. */
+static void bt_launch_op(App *a, BtOp *op)
+{
+    if (!bt_op_live(op)) {
+        g_free(op);
+        return;
+    }
+    if (op->kind == BT_ACTION_FORGET) {
+        /* RemoveDevice is an Adapter1 method on the adapter object, not an
+         * ObjectManager method on the root object. */
+        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, a->ui.bt_adapter_path,
+                               BLUEZ_ADAPTER_IFACE, "RemoveDevice",
+                               g_variant_new("(o)", op->path), NULL,
+                               G_DBUS_CALL_FLAGS_NONE, BT_ACTION_TIMEOUT_MS,
+                               a->bt_cancel, bt_action_cb, op);
+        return;
+    }
+
+    const char *method = "Connect";
+    int timeout = BT_CONNECT_TIMEOUT_MS;
+    if (op->kind == BT_ACTION_DISCONNECT) {
+        method = "Disconnect";
+        timeout = BT_ACTION_TIMEOUT_MS;
+    } else if (op->kind == BT_ACTION_PAIR) {
+        method = "Pair";
+        /* Pairing waits on the agent dialog, so allow plenty of time. */
+        timeout = BT_PAIR_TIMEOUT_MS;
+    }
+    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, op->path,
+                           BLUEZ_DEVICE_IFACE, method, NULL, NULL,
+                           G_DBUS_CALL_FLAGS_NONE, timeout,
+                           a->bt_cancel, bt_action_cb, op);
+}
+
 static void start_bt_action(App *a, int kind, int row)
 {
     Ui *u = &a->ui;
@@ -3894,7 +4169,11 @@ static void start_bt_action(App *a, int kind, int row)
     op->kind = kind;
     snprintf(op->name, sizeof op->name, "%s", d->name);
     snprintf(op->mac, sizeof op->mac, "%s", d->mac);
+    snprintf(op->addr_type, sizeof op->addr_type, "%s", d->addr_type);
     snprintf(op->path, sizeof op->path, "%s", d->path);
+    snprintf(op->adapter_path, sizeof op->adapter_path, "%s",
+             u->bt_adapter_path);
+    op->from_found = found ? 1 : 0;
     a->bt_op = op;
     a->bt_pending++;
     u->bt_action_kind = kind;
@@ -3902,29 +4181,15 @@ static void start_bt_action(App *a, int kind, int row)
     u->bt_msg[0] = 0;
     mark_dirty(a);
 
-    if (kind == BT_ACTION_FORGET) {
-        /* RemoveDevice is an Adapter1 method on the adapter object, not an
-         * ObjectManager method on the root object. */
-        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, u->bt_adapter_path,
-                               BLUEZ_ADAPTER_IFACE, "RemoveDevice",
-                               g_variant_new("(o)", op->path), NULL,
-                               G_DBUS_CALL_FLAGS_NONE, BT_ACTION_TIMEOUT_MS,
-                               a->bt_cancel, bt_action_cb, op);
+    if (found && (kind == BT_ACTION_CONNECT || kind == BT_ACTION_PAIR)) {
+        /* Capture the row before stopping the scan: BlueZ may drop the
+         * temporary object as soon as discovery ends. ConnectDevice below
+         * reconnects from the saved address/address type. */
+        u->bt_found_hold = 1;
+        stop_bt_discovery(a);
+        bt_start_connect_device(a, op);
     } else {
-        const char *method = "Connect";
-        int timeout = BT_ACTION_TIMEOUT_MS;
-        if (kind == BT_ACTION_DISCONNECT)
-            method = "Disconnect";
-        else if (kind == BT_ACTION_PAIR) {
-            method = "Pair";
-            /* Pairing waits on the agent dialog, so allow plenty of time. */
-            timeout = BT_PAIR_TIMEOUT_MS;
-        }
-        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, op->path,
-                               BLUEZ_DEVICE_IFACE, method,
-                               NULL, NULL, G_DBUS_CALL_FLAGS_NONE,
-                               timeout, a->bt_cancel,
-                               bt_action_cb, op);
+        bt_launch_op(a, op);
     }
 }
 
@@ -4665,6 +4930,7 @@ static int build_base_cache(App *a, int w, int h)
 }
 
 static void ui_step(Ui *u, double dt);
+static void request_frame(App *a);
 
 static void frame_done(void *data, struct wl_callback *cb, uint32_t time)
 {
@@ -4684,6 +4950,13 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t time)
     a->ui.t = now - a->t0;
     ui_step(&a->ui, dt);
     a->ui.deco_t += dt;
+
+    if (rainbow_mode && accent_tick(now)) {
+        mark_dirty(a);
+        /* Do not request another callback here: the main loop only paints when
+         * no frame callback is outstanding, and app_draw() re-arms the chain
+         * after each submitted frame. */
+    }
 }
 
 static const struct wl_callback_listener frame_listener = {
@@ -5731,9 +6004,12 @@ static int hit_row_action(const Ui *u, int row, double x, double y)
             return WIFI_ACTION_NONE;
 
         if (row >= u->bt_count) {
-            /* Discovered (unpaired) rows only offer PAIR. */
+            /* Discovered rows offer a direct CONNECT as well as PAIR. */
             if (row >= u->bt_count + u->bt_found_count)
                 return WIFI_ACTION_NONE;
+            row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
+            if (x >= ax && x <= ax + aw)
+                return BT_ACTION_CONNECT;
             row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
             if (x >= ax && x <= ax + aw)
                 return BT_ACTION_PAIR;
@@ -6653,6 +6929,25 @@ ctl_handle_line(App *a, char *line)
         return;
     }
 
+    if (!strncmp(line, "rainbow", 7) &&
+        (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
+        const char *arg = line + 7;
+        while (*arg == ' ' || *arg == '\t')
+            arg++;
+        int on;
+        if (!*arg || !strcmp(arg, "toggle"))
+            on = !rainbow_mode;
+        else if (!strcmp(arg, "on"))
+            on = 1;
+        else if (!strcmp(arg, "off"))
+            on = 0;
+        else
+            return;
+        rainbow_set(on, mono_sec());
+        mark_dirty(a);
+        return;
+    }
+
     if (strncmp(line, "accent", 6) == 0 &&
         (line[6] == ' ' || line[6] == '\t')) {
         const char *arg = line + 6;
@@ -7176,10 +7471,11 @@ int main(int argc, char **argv)
         return 2;
 
     if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
-        printf("usage: %s [ACCENT] [--screenshot PATH [wifi|bluetooth] "
-               "[on|off]]\n\n"
+        printf("usage: %s [ACCENT] [rainbow] [--screenshot PATH "
+               "[wifi|bluetooth] [on|off]]\n\n"
                "  ACCENT              #RRGGBB or RRGGBB, for example '#748382'\n"
                "  --accent COLOR      explicit form of ACCENT\n"
+               "  rainbow             cycle accent colours (or --rainbow)\n"
                "  --screenshot PATH   render a preview frame to PATH and exit\n"
                "                     optional tab: wifi (default) or bluetooth\n"
                "                     optional state: on (default) or off\n\n"
@@ -7189,6 +7485,7 @@ int main(int argc, char **argv)
                "          saved rows: click to activate, buttons disconnect/forget\n"
                "          Bluetooth rows: connect, disconnect, forget\n"
                "live accent: jtnetworksctl accent '#RRGGBB'\n"
+                "             jtnetworksctl rainbow [on|off|toggle]\n"
                "requires a Wayland compositor supporting xdg-shell\n", argv[0]);
         return 0;
     }
@@ -7336,6 +7633,16 @@ int main(int argc, char **argv)
             mark_dirty(&a);
         }
 
+        /* Coalesced BlueZ signal refresh: one state read for a whole burst
+         * of device/adapter property changes. */
+        if (a.bt_refresh_at > 0.0 && now >= a.bt_refresh_at) {
+            a.bt_refresh_at = 0.0;
+            read_bt(&a.ui, a.bt_bus, a.bt_cancel);
+            update_hover(&a);
+            update_cursor(&a);
+            mark_dirty(&a);
+        }
+
         if (a.resync_at > 0.0 && now >= a.resync_at) {
             sys_refresh(&a.ui, a.nm, a.bt_bus, a.bt_cancel);
             update_hover(&a);
@@ -7367,7 +7674,7 @@ int main(int argc, char **argv)
             update_cursor(&a);
         }
         int animating = k_animating || tab_animating ||
-                        spinner_animating || scroll_animating;
+                        spinner_animating || scroll_animating || rainbow_mode;
         /* List rows live in the cached base frame, so scrolling must
          * repaint the whole content instead of overlaying the cache. */
         int use_cache = !(k_animating || tab_animating || scroll_animating);
@@ -7377,10 +7684,11 @@ int main(int argc, char **argv)
         prev_animating = animating;
 
         /* Ambient decoration and eased values are advanced in frame_done(),
-         * on the compositor's frame clock.  Tab crossfades run at TAB_FPS;
-         * other transitions and idle ambient motion are slower. */
+         * on the compositor's frame clock.  Rainbow cycling and tab
+         * crossfades run at TAB_FPS; other transitions and idle ambient
+         * motion are slower. */
         double interval;
-        if (scroll_animating || tab_animating)
+        if (rainbow_mode || scroll_animating || tab_animating)
             interval = 1.0 / TAB_FPS;
         else if (k_animating || caret_animating)
             interval = 1.0 / 30.0;
@@ -7422,6 +7730,12 @@ int main(int argc, char **argv)
         }
         if (a.resync_at > 0.0) {
             double wait = a.resync_at - mono_sec();
+            if (wait < 0.0) wait = 0.0;
+            int rt = (int)(wait * 1000.0) + 1;
+            if (rt < timeout) timeout = rt;
+        }
+        if (a.bt_refresh_at > 0.0) {
+            double wait = a.bt_refresh_at - mono_sec();
             if (wait < 0.0) wait = 0.0;
             int rt = (int)(wait * 1000.0) + 1;
             if (rt < timeout) timeout = rt;

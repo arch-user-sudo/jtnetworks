@@ -66,6 +66,7 @@ cd ~/jtnetworks
 make
 ./jtnetworks
 ./jtnetworks '#748382'   # override the amber accent
+./jtnetworks rainbow     # cycle the accent colours (or --rainbow)
 ```
 
 The accent can be given as a positional `#RRGGBB` or `RRGGBB` value, or with
@@ -78,8 +79,14 @@ The accent can also be changed while the window is running:
 ```sh
 jtnetworksctl accent '#748382'
 jtnetworksctl '#748382'      # shorthand
+jtnetworksctl rainbow        # toggle colour cycling
+jtnetworksctl rainbow on     # or: off / toggle
 jtnetworksctl quit
 ```
+
+`rainbow` cycles through the hue wheel every eight seconds. Turning it off
+restores the accent that was in use before; setting an explicit accent stops
+the cycling and becomes the new base colour.
 
 JTLab uses this control socket to update the accent live when the wallpaper
 changes, so a running network panel does not need to restart.
@@ -197,19 +204,33 @@ make preview-bt
   Tab/radio transitions and changes to the static UI rebuild the cache.
 - Bluetooth state and devices come from BlueZ's
   `org.freedesktop.DBus.ObjectManager.GetManagedObjects` on the system
-  bus, read through GDBus. Row actions call `Device1.Connect`,
-  `Device1.Disconnect`, `Device1.Pair`, or `ObjectManager.RemoveDevice`
-  asynchronously; no helper processes are spawned. BlueZ property/object
-  signals refresh the panel when devices or the adapter change
-  externally.
+  bus, read through GDBus. Rows include paired, bonded, and connected
+  devices; devices that are only advertising appear as **Nearby** while
+  discovery is active. Nearby rows offer **CONNECT** and **PAIR**, so a
+  device that allows unpaired GATT connections can be used without bonding
+  first. BlueZ sometimes reports one physical device through more than one
+  object path; entries are collapsed by MAC address, preferring the
+  paired/bonded/connected row. Actions on paired rows call
+  `Device1.Connect`, `Device1.Disconnect`, `Device1.Pair`, or
+  `Adapter1.RemoveDevice` asynchronously. Nearby rows capture BlueZ's
+  `Address` and `AddressType` while advertising; because low-power devices
+  often use temporary random addresses that disappear when scanning stops,
+  their CONNECT/PAIR actions stop discovery and call
+  `Adapter1.ConnectDevice` with the saved address/type. PAIR then calls
+  `Device1.Pair` on the object path BlueZ returns. The Nearby row is held
+  briefly during that handoff so it does not vanish mid-action. No helper
+  processes are spawned. The panel does not manage BlueZ's connection
+  lifecycle: it sends the user's request, then follows BlueZ's
+  property/object signals for the resulting state. There is no custom busy
+  retry, services polling, or automatic `Trusted` write. Connect uses a
+  60-second timeout and pairing a 120-second timeout. Relevant BlueZ
+  property/object signals are coalesced into one refresh, so a burst of LE
+  advertisement data does not repeatedly block the Wayland loop.
 - `PAIR NEW` calls `Adapter1.StartDiscovery` / `StopDiscovery` and shows
   discovered unpaired devices as **Nearby** rows. An in-process
   `org.bluez.Agent1` answers BlueZ's PIN, passkey, confirmation, and
-  authorization requests through a modal dialog in the panel.
-- A successful Bluetooth connection or pairing sets `Device1.Trusted`
-  via `Properties.Set`. During a state refresh, any connected-but-untrusted
-  device is trusted as well. Screenshot mode never mutates Bluetooth
-  state.
+  authorization requests through a modal dialog in the panel. Screenshot
+  mode never mutates Bluetooth state.
 - The Wi-Fi radio toggle uses the NetworkManager D-Bus property through
   libnm; the Bluetooth toggle sets `Adapter1.Powered` over D-Bus.
 - After an action or toggle the panel re-reads the real state shortly
