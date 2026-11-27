@@ -141,6 +141,7 @@ static double WIN_H = WIN_H_DESIGN;
 #define ROW_ACTION_RIGHT_PAD 14.0
 #define ROW_ACTION_GAP 6.0
 #define ROW_ACTION_FORGET_W 56.0
+#define ROW_ACTION_TRUST_W   56.0
 #define ROW_ACTION_DISCONNECT_W 82.0
 
 #define TOGGLE_X (WIN_W - 120.0)
@@ -594,7 +595,8 @@ enum {
     BT_ACTION_DISCONNECT = 11,
     BT_ACTION_FORGET,
     BT_ACTION_CONNECT,
-    BT_ACTION_PAIR
+    BT_ACTION_PAIR,
+    BT_ACTION_TRUST
 };
 
 /* What the BlueZ agent is currently asking the user about. */
@@ -1752,8 +1754,8 @@ static void row_action_rect(int kind, double right, double y,
         *w = ROW_ACTION_FORGET_W;
         *x = right - ROW_ACTION_FORGET_W;
     } else if (kind == BT_ACTION_PAIR) {
-        /* Nearby rows put CONNECT in the main slot and PAIR in the narrow
-         * right slot, matching Paired rows' CONNECT/FORGET layout. */
+        /* Wi-Fi and the generic two-button layout keep the narrow slot at
+         * the right edge. Bluetooth rows use bt_row_action_rect(). */
         *w = ROW_ACTION_FORGET_W;
         *x = right - *w;
     } else {
@@ -1762,6 +1764,26 @@ static void row_action_rect(int kind, double right, double y,
              ROW_ACTION_DISCONNECT_W;
     }
     (void)y;
+}
+
+/* Bluetooth rows have three actions: the main connect/disconnect slot on the
+ * left, TRUST in the middle, and PAIR/FORGET on the right. Keeping this in one
+ * helper makes painting and hit-testing use identical rectangles. */
+static void bt_row_action_rect(int kind, double right, double y,
+                               double *x, double *w)
+{
+    (void)y;
+    if (kind == BT_ACTION_PAIR || kind == BT_ACTION_FORGET) {
+        *w = ROW_ACTION_FORGET_W;
+        *x = right - *w;
+    } else if (kind == BT_ACTION_TRUST) {
+        *w = ROW_ACTION_TRUST_W;
+        *x = right - ROW_ACTION_FORGET_W - ROW_ACTION_GAP - *w;
+    } else {
+        *w = ROW_ACTION_DISCONNECT_W;
+        *x = right - ROW_ACTION_FORGET_W - ROW_ACTION_GAP -
+             ROW_ACTION_TRUST_W - ROW_ACTION_GAP - *w;
+    }
 }
 
 static void paint_row_action(cairo_t *cr, Ui *u, int row, int kind,
@@ -1789,6 +1811,8 @@ static void paint_row_action(cairo_t *cr, Ui *u, int row, int kind,
         label = "FORGET";
     else if (kind == BT_ACTION_PAIR)
         label = "PAIR";
+    else if (kind == BT_ACTION_TRUST)
+        label = "TRUST";
     else if (connect)
         label = "CONNECT";
     text_draw(cr, label, 7.2, 600, fg,
@@ -1978,8 +2002,13 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
         text_draw(cr, d->name, 11.8, d->connected ? 600 : 500,
                   C_FG, d->connected ? 0.96 : 0.80,
                   CONTENT_X + 62.0, y + 11.0, ALIGN_LEFT, 0.0);
-        text_draw(cr, found ? d->mac : dev_kind_name(d->kind),
-                  8.4, 400, C_DIM, 0.62,
+        char sub[128];
+        if (found)
+            snprintf(sub, sizeof sub, "%s", d->mac);
+        else
+            snprintf(sub, sizeof sub, "%s%s", dev_kind_name(d->kind),
+                     d->trusted ? "  ( trusted )" : "");
+        text_draw(cr, sub, 8.4, 400, C_DIM, 0.62,
                   CONTENT_X + 62.0, y + 29.0, ALIGN_LEFT, 0.15);
 
         const char *status = found ? "Nearby" :
@@ -1996,6 +2025,8 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
             const char *label = "CONNECTING…";
             if (u->bt_action_kind == BT_ACTION_PAIR)
                 label = "PAIRING…";
+            else if (u->bt_action_kind == BT_ACTION_TRUST)
+                label = "TRUSTING…";
             else if (u->bt_action_kind == BT_ACTION_DISCONNECT)
                 label = "DISCONNECTING…";
             else if (u->bt_action_kind == BT_ACTION_FORGET)
@@ -2008,16 +2039,20 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
             double ay = y + ROW_ACTION_Y_OFF;
             double ax, aw;
             if (found) {
-                row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
+                bt_row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_CONNECT, ax, ay, aw);
-                row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
+                bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
+                paint_row_action(cr, u, i, BT_ACTION_TRUST, ax, ay, aw);
+                bt_row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_PAIR, ax, ay, aw);
             } else {
                 int main_kind = d->connected ? BT_ACTION_DISCONNECT :
                                               BT_ACTION_CONNECT;
-                row_action_rect(main_kind, right, ay, &ax, &aw);
+                bt_row_action_rect(main_kind, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, main_kind, ax, ay, aw);
-                row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
+                bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
+                paint_row_action(cr, u, i, BT_ACTION_TRUST, ax, ay, aw);
+                bt_row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_FORGET, ax, ay, aw);
             }
         }
@@ -3663,6 +3698,8 @@ static void bt_finish_op(BtOp *op, int ok, const char *detail)
             snprintf(u->bt_msg, sizeof u->bt_msg, "Forgot %s", op->name);
         else if (kind == BT_ACTION_PAIR)
             snprintf(u->bt_msg, sizeof u->bt_msg, "Paired with %s", op->name);
+        else if (kind == BT_ACTION_TRUST)
+            snprintf(u->bt_msg, sizeof u->bt_msg, "Trusted %s", op->name);
         else
             snprintf(u->bt_msg, sizeof u->bt_msg, "Connected to %s", op->name);
         u->bt_msg_t = u->t;
@@ -4114,6 +4151,12 @@ static void bt_launch_op(App *a, BtOp *op)
 {
     if (!bt_op_live(op)) {
         g_free(op);
+        return;
+    }
+    if (op->kind == BT_ACTION_TRUST) {
+        bt_set_property(a->bt_bus, a->bt_cancel, op->path,
+                        BLUEZ_DEVICE_IFACE, "Trusted",
+                        g_variant_new_boolean(TRUE), bt_action_cb, op);
         return;
     }
     if (op->kind == BT_ACTION_FORGET) {
@@ -6007,10 +6050,13 @@ static int hit_row_action(const Ui *u, int row, double x, double y)
             /* Discovered rows offer a direct CONNECT as well as PAIR. */
             if (row >= u->bt_count + u->bt_found_count)
                 return WIFI_ACTION_NONE;
-            row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
+            bt_row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
             if (x >= ax && x <= ax + aw)
                 return BT_ACTION_CONNECT;
-            row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
+            bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
+            if (x >= ax && x <= ax + aw)
+                return BT_ACTION_TRUST;
+            bt_row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
             if (x >= ax && x <= ax + aw)
                 return BT_ACTION_PAIR;
             return WIFI_ACTION_NONE;
@@ -6019,10 +6065,13 @@ static int hit_row_action(const Ui *u, int row, double x, double y)
         const BtDev *d = &u->bt[row];
         int main_kind = d->connected ? BT_ACTION_DISCONNECT :
                                        BT_ACTION_CONNECT;
-        row_action_rect(main_kind, right, ay, &ax, &aw);
+        bt_row_action_rect(main_kind, right, ay, &ax, &aw);
         if (x >= ax && x <= ax + aw)
             return main_kind;
-        row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
+        bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
+        if (x >= ax && x <= ax + aw)
+            return BT_ACTION_TRUST;
+        bt_row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
         if (x >= ax && x <= ax + aw)
             return BT_ACTION_FORGET;
     }
@@ -7321,7 +7370,8 @@ static void seed_demo(Ui *u)
           .connected = 0 },
     };
     static const BtDev demo_bt[3] = {
-        { .name = "WH-1000XM4", .kind = DEV_HEADPHONES, .connected = 1 },
+        { .name = "WH-1000XM4", .kind = DEV_HEADPHONES,
+          .connected = 1, .trusted = 1 },
         { .name = "MX Master 3", .kind = DEV_MOUSE, .connected = 0 },
         { .name = "Pixel Buds Pro", .kind = DEV_EARBUDS, .connected = 0 },
     };

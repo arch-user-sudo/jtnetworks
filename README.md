@@ -206,13 +206,15 @@ make preview-bt
   `org.freedesktop.DBus.ObjectManager.GetManagedObjects` on the system
   bus, read through GDBus. Rows include paired, bonded, and connected
   devices; devices that are only advertising appear as **Nearby** while
-  discovery is active. Nearby rows offer **CONNECT** and **PAIR**, so a
-  device that allows unpaired GATT connections can be used without bonding
-  first. BlueZ sometimes reports one physical device through more than one
+  discovery is active. Nearby rows offer **CONNECT**, **TRUST**, and
+  **PAIR**, so a device that allows unpaired GATT connections can be used
+  without bonding first. Paired rows also offer **TRUST** and show
+  `( trusted )` beside the device details when BlueZ reports `Trusted=true`.
+  BlueZ sometimes reports one physical device through more than one
   object path; entries are collapsed by MAC address, preferring the
   paired/bonded/connected row. Actions on paired rows call
-  `Device1.Connect`, `Device1.Disconnect`, `Device1.Pair`, or
-  `Adapter1.RemoveDevice` asynchronously. Nearby rows capture BlueZ's
+  `Device1.Connect`, `Device1.Disconnect`, `Properties.Set` for `Trusted`,
+  or `Adapter1.RemoveDevice` asynchronously. Nearby rows capture BlueZ's
   `Address` and `AddressType` while advertising; because low-power devices
   often use temporary random addresses that disappear when scanning stops,
   their CONNECT/PAIR actions stop discovery and call
@@ -222,7 +224,8 @@ make preview-bt
   processes are spawned. The panel does not manage BlueZ's connection
   lifecycle: it sends the user's request, then follows BlueZ's
   property/object signals for the resulting state. There is no custom busy
-  retry, services polling, or automatic `Trusted` write. Connect uses a
+  retry, services polling, or automatic `Trusted` write; only the explicit
+  TRUST button changes that property. Connect uses a
   60-second timeout and pairing a 120-second timeout. Relevant BlueZ
   property/object signals are coalesced into one refresh, so a burst of LE
   advertisement data does not repeatedly block the Wayland loop.
