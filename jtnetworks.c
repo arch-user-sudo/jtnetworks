@@ -3041,6 +3041,8 @@ struct App {
     guint bt_agent_id;
     GDBusNodeInfo *bt_agent_info;
     GDBusMethodInvocation *bt_agent_invocation; /* held while dialog is open */
+    int bt_agent_display_only;  /* DisplayPinCode/Passkey: no agent reply held */
+    uint64_t bt_agent_gen;      /* ignores stale registration callbacks */
     char bt_agent_path[128];
     double bt_poll_at;          /* periodic refresh while scanning */
     double bt_refresh_at;       /* coalesced refresh after BlueZ signals */
@@ -3229,6 +3231,7 @@ struct BtOp {
     char path[128];
     char adapter_path[128];
     int from_found;
+    int tried_connect_device;
     int on;
 };
 
@@ -3742,6 +3745,24 @@ static void bt_power_cb(GObject *source, GAsyncResult *result, gpointer data)
     bt_finish_op(op, !msg[0], msg[0] ? msg : NULL);
 }
 
+static void bt_launch_op(App *a, BtOp *op);
+static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
+                                 gpointer data);
+static void bt_start_connect_device(App *a, BtOp *op);
+
+/* A discovered object can be removed as soon as scanning stops, especially for
+ * LE devices using temporary random addresses. Blueman pairs discovered
+ * objects directly; use ConnectDevice only when that direct Pair says the
+ * object is gone or the method is unavailable. */
+static int bt_pair_needs_connect_device(const char *msg)
+{
+    return msg && (strcasestr(msg, "UnknownObject") ||
+                   strcasestr(msg, "DoesNotExist") ||
+                   strcasestr(msg, "NoSuchDevice") ||
+                   strcasestr(msg, "NotSupported") ||
+                   strcasestr(msg, "UnknownMethod"));
+}
+
 static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
 {
     BtOp *op = data;
@@ -3762,14 +3783,18 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
     if (reply)
         g_variant_unref(reply);
 
+    if (msg[0] && op->kind == BT_ACTION_PAIR && op->from_found &&
+        !op->tried_connect_device && bt_pair_needs_connect_device(msg)) {
+        op->a->ui.bt_found_hold = 1;
+        stop_bt_discovery(op->a);
+        bt_start_connect_device(op->a, op);
+        return;
+    }
+
     /* BlueZ owns the connection lifecycle. The footer only reports what the
      * method call returned; rows follow the later PropertiesChanged signals. */
     bt_finish_op(op, !msg[0], msg[0] ? msg : NULL);
 }
-
-static void bt_launch_op(App *a, BtOp *op);
-static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
-                                 gpointer data);
 
 /* Nearby LE devices are often temporary D-Bus objects with random addresses.
  * StopDiscovery can remove them before Device1.Connect/Pair arrives, while
@@ -3778,6 +3803,8 @@ static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
  * BlueZ create/reuse the object itself. */
 static void bt_start_connect_device(App *a, BtOp *op)
 {
+    op->tried_connect_device = 1;
+
     GVariantBuilder props;
     g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&props, "{sv}", "Address",
@@ -4224,7 +4251,7 @@ static void start_bt_action(App *a, int kind, int row)
     u->bt_msg[0] = 0;
     mark_dirty(a);
 
-    if (found && (kind == BT_ACTION_CONNECT || kind == BT_ACTION_PAIR)) {
+    if (found && kind == BT_ACTION_CONNECT) {
         /* Capture the row before stopping the scan: BlueZ may drop the
          * temporary object as soon as discovery ends. ConnectDevice below
          * reconnects from the saved address/address type. */
@@ -4232,6 +4259,9 @@ static void start_bt_action(App *a, int kind, int row)
         stop_bt_discovery(a);
         bt_start_connect_device(a, op);
     } else {
+        /* Pair goes straight to Device1.Pair on the object BlueZ advertised,
+         * like Blueman and bluetoothctl. bt_action_cb falls back to
+         * ConnectDevice only if that object has already disappeared. */
         bt_launch_op(a, op);
     }
 }
@@ -4466,6 +4496,7 @@ static void paint_pair_caret(cairo_t *cr, Ui *u)
 static void bt_agent_cancel(App *a)
 {
     Ui *u = &a->ui;
+    a->bt_agent_display_only = 0;
     if (a->bt_agent_invocation) {
         g_dbus_method_invocation_return_dbus_error(
             a->bt_agent_invocation, "org.bluez.Error.Canceled",
@@ -4483,8 +4514,23 @@ static void bt_agent_cancel(App *a)
 static void bt_agent_submit(App *a)
 {
     Ui *u = &a->ui;
+    if (!u->pair_open)
+        return;
+
+    /* DisplayPinCode/DisplayPasskey are notifications: BlueZ already got its
+     * void reply when the dialog opened. Dismissing the dialog must not send
+     * a second reply or hold up a later RequestConfirmation. */
+    if (a->bt_agent_display_only) {
+        a->bt_agent_display_only = 0;
+        pair_modal_clear(u);
+        update_hover(a);
+        update_cursor(a);
+        mark_dirty(a);
+        return;
+    }
+
     GDBusMethodInvocation *inv = a->bt_agent_invocation;
-    if (!inv || !u->pair_open)
+    if (!inv)
         return;
     PairModalKind kind = u->pair_kind;
 
@@ -4650,7 +4696,7 @@ static const char bt_agent_xml[] =
     "    <method name='DisplayPasskey'>"
     "      <arg name='device' type='o' direction='in'/>"
     "      <arg name='passkey' type='u' direction='in'/>"
-    "      <arg name='entered' type='u' direction='in'/>"
+    "      <arg name='entered' type='q' direction='in'/>"
     "    </method>"
     "    <method name='RequestConfirmation'>"
     "      <arg name='device' type='o' direction='in'/>"
@@ -4676,10 +4722,13 @@ static void bt_agent_method_call(GDBusConnection *connection,
 {
     (void)connection; (void)sender; (void)object_path; (void)interface_name;
     App *a = user_data;
+    Ui *u = &a->ui;
     PairModalKind kind = PAIR_MODAL_NONE;
     gchar *path = NULL;
     const gchar *code = NULL;
-    guint32 passkey = 0, entered = 0;
+    guint32 passkey = 0;
+    guint16 entered = 0;
+    int display_only = 0;
     char codebuf[32] = { 0 };
 
     if (!g_strcmp0(method_name, "Cancel")) {
@@ -4694,55 +4743,80 @@ static void bt_agent_method_call(GDBusConnection *connection,
         g_dbus_method_invocation_return_value(invocation, NULL);
         return;
     }
-    if (a->bt_agent_invocation) {
-        g_dbus_method_invocation_return_dbus_error(
-            invocation, "org.bluez.Error.InProgress",
-            "Another pairing request is pending");
-        return;
-    }
-    /* A pair dialog and the Wi-Fi password dialog share the same geometry
-     * and keyboard focus; reject the agent call instead of stranding an
-     * invocation that would never get a dialog or a reply. */
-    if (a->ui.connect_open) {
-        g_dbus_method_invocation_return_dbus_error(
-            invocation, "org.bluez.Error.InProgress",
-            "Wi-Fi password dialog is open");
-        return;
-    }
 
-    if (!g_strcmp0(method_name, "RequestPinCode")) {
-        g_variant_get(params, "(o)", &path);
-        kind = PAIR_MODAL_PIN;
-    } else if (!g_strcmp0(method_name, "DisplayPinCode")) {
+    if (!g_strcmp0(method_name, "DisplayPinCode")) {
         g_variant_get(params, "(o&s)", &path, &code);
         kind = PAIR_MODAL_DISPLAY_PIN;
-    } else if (!g_strcmp0(method_name, "RequestPasskey")) {
-        g_variant_get(params, "(o)", &path);
-        kind = PAIR_MODAL_PASSKEY;
+        display_only = 1;
     } else if (!g_strcmp0(method_name, "DisplayPasskey")) {
-        g_variant_get(params, "(ouu)", &path, &passkey, &entered);
+        /* BlueZ declares entered as uint16, not uint32. A wrong signature here
+         * makes GDBus reject every DisplayPasskey call and stalls pairing. */
+        g_variant_get(params, "(ouq)", &path, &passkey, &entered);
         snprintf(codebuf, sizeof codebuf, "%06u", passkey);
         code = codebuf;
         kind = PAIR_MODAL_DISPLAY_PASSKEY;
-    } else if (!g_strcmp0(method_name, "RequestConfirmation")) {
-        g_variant_get(params, "(ou)", &path, &passkey);
-        snprintf(codebuf, sizeof codebuf, "%06u", passkey);
-        code = codebuf;
-        kind = PAIR_MODAL_CONFIRM;
-    } else if (!g_strcmp0(method_name, "RequestAuthorization")) {
-        g_variant_get(params, "(o)", &path);
-        kind = PAIR_MODAL_AUTHORIZE;
-    } else if (!g_strcmp0(method_name, "AuthorizeService")) {
-        g_variant_get(params, "(o&s)", &path, &code);
-        kind = PAIR_MODAL_AUTHORIZE;
+        display_only = 1;
     } else {
-        g_dbus_method_invocation_return_error(
-            invocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
-            "Unknown agent method");
+        /* A display dialog is informational only; make room for a real
+         * RequestConfirmation/Passkey prompt if BlueZ sends one next. */
+        if (a->bt_agent_display_only && u->pair_open) {
+            a->bt_agent_display_only = 0;
+            pair_modal_clear(u);
+        }
+        if (a->bt_agent_invocation || u->pair_open || u->connect_open) {
+            g_dbus_method_invocation_return_dbus_error(
+                invocation, "org.bluez.Error.InProgress",
+                "Another pairing request is pending");
+            return;
+        }
+        if (!g_strcmp0(method_name, "RequestPinCode")) {
+            g_variant_get(params, "(o)", &path);
+            kind = PAIR_MODAL_PIN;
+        } else if (!g_strcmp0(method_name, "RequestPasskey")) {
+            g_variant_get(params, "(o)", &path);
+            kind = PAIR_MODAL_PASSKEY;
+        } else if (!g_strcmp0(method_name, "RequestConfirmation")) {
+            g_variant_get(params, "(ou)", &path, &passkey);
+            snprintf(codebuf, sizeof codebuf, "%06u", passkey);
+            code = codebuf;
+            kind = PAIR_MODAL_CONFIRM;
+        } else if (!g_strcmp0(method_name, "RequestAuthorization")) {
+            g_variant_get(params, "(o)", &path);
+            kind = PAIR_MODAL_AUTHORIZE;
+        } else if (!g_strcmp0(method_name, "AuthorizeService")) {
+            g_variant_get(params, "(o&s)", &path, &code);
+            kind = PAIR_MODAL_AUTHORIZE;
+        } else {
+            g_dbus_method_invocation_return_error(
+                invocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
+                "Unknown agent method");
+            return;
+        }
+    }
+    (void)entered;
+
+    if (display_only) {
+        /* BlueZ expects these methods to return immediately. Never hold their
+         * invocation: DisplayPasskey is repeated as keys are typed and can be
+         * followed by a separate confirmation request. */
+        if (!u->connect_open && !a->bt_agent_invocation) {
+            if (!u->pair_open) {
+                pair_modal_open(a, kind, path, code);
+            } else {
+                const char *name = find_bt_name(u, path);
+                snprintf(u->pair_device, sizeof u->pair_device, "%s",
+                         (name && name[0]) ? name : "Bluetooth device");
+                u->pair_kind = kind;
+                snprintf(u->pair_code, sizeof u->pair_code, "%s",
+                         code ? code : "");
+                mark_dirty(a);
+            }
+            a->bt_agent_display_only = 1;
+        }
+        g_dbus_method_invocation_return_value(invocation, NULL);
         g_free(path);
         return;
     }
-    (void)entered;
 
     a->bt_agent_invocation = invocation;
     snprintf(a->bt_agent_path, sizeof a->bt_agent_path, "%s",
@@ -4754,6 +4828,47 @@ static void bt_agent_method_call(GDBusConnection *connection,
 static const GDBusInterfaceVTable bt_agent_vtable = {
     .method_call = bt_agent_method_call,
 };
+
+typedef struct {
+    App *a;
+    uint64_t gen;
+} BtAgentRegisterOp;
+
+/* Blueman only asks BlueZ to make the agent default after RegisterAgent has
+ * succeeded. Doing both back-to-back can leave pairing with no default agent
+ * on slower/restarted bluetoothd instances. */
+static void bt_agent_register_cb(GObject *source, GAsyncResult *result,
+                                 gpointer data)
+{
+    BtAgentRegisterOp *op = data;
+    App *a = op->a;
+    uint64_t gen = op->gen;
+    GError *err = NULL;
+    GVariant *reply = source ? g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err) : NULL;
+
+    g_free(op);
+    if (reply)
+        g_variant_unref(reply);
+
+    if (gen != a->bt_agent_gen || !a->bt_agent_id) {
+        g_clear_error(&err);
+        return;
+    }
+    if (err) {
+        fprintf(stderr, "jtnetworks: cannot register pairing agent: %s\n",
+                err->message);
+        g_clear_error(&err);
+        return;
+    }
+    g_clear_error(&err);
+
+    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
+                           BLUEZ_AGENT_MANAGER_IFACE, "RequestDefaultAgent",
+                           g_variant_new("(o)", BLUEZ_AGENT_PATH),
+                           NULL, G_DBUS_CALL_FLAGS_NONE, BT_SET_TIMEOUT_MS,
+                           a->bt_cancel, bt_ignore_cb, NULL);
+}
 
 static void bt_agent_register(App *a)
 {
@@ -4782,21 +4897,20 @@ static void bt_agent_register(App *a)
         return;
     }
 
+    BtAgentRegisterOp *op = g_new0(BtAgentRegisterOp, 1);
+    op->a = a;
+    op->gen = ++a->bt_agent_gen;
     g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
                            BLUEZ_AGENT_MANAGER_IFACE, "RegisterAgent",
                            g_variant_new("(os)", BLUEZ_AGENT_PATH,
                                          "KeyboardDisplay"),
                            NULL, G_DBUS_CALL_FLAGS_NONE, BT_SET_TIMEOUT_MS,
-                           a->bt_cancel, bt_ignore_cb, NULL);
-    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
-                           BLUEZ_AGENT_MANAGER_IFACE, "RequestDefaultAgent",
-                           g_variant_new("(o)", BLUEZ_AGENT_PATH),
-                           NULL, G_DBUS_CALL_FLAGS_NONE, BT_SET_TIMEOUT_MS,
-                           a->bt_cancel, bt_ignore_cb, NULL);
+                           a->bt_cancel, bt_agent_register_cb, op);
 }
 
 static void bt_agent_unregister(App *a)
 {
+    a->bt_agent_gen++;
     bt_agent_cancel(a);
     if (a->bt_agent_id && a->bt_bus) {
         g_dbus_connection_unregister_object(a->bt_bus, a->bt_agent_id);

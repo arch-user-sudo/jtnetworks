@@ -215,13 +215,18 @@ make preview-bt
   paired/bonded/connected row. Actions on paired rows call
   `Device1.Connect`, `Device1.Disconnect`, `Properties.Set` for `Trusted`,
   or `Adapter1.RemoveDevice` asynchronously. Nearby rows capture BlueZ's
-  `Address` and `AddressType` while advertising; because low-power devices
+  `Address` and `AddressType` while advertising. Because low-power devices
   often use temporary random addresses that disappear when scanning stops,
-  their CONNECT/PAIR actions stop discovery and call
-  `Adapter1.ConnectDevice` with the saved address/type. PAIR then calls
-  `Device1.Pair` on the object path BlueZ returns. The Nearby row is held
-  briefly during that handoff so it does not vanish mid-action. No helper
-  processes are spawned. The panel does not manage BlueZ's connection
+  CONNECT stops discovery and calls `Adapter1.ConnectDevice` with the saved
+  address/type. PAIR calls `Device1.Pair` directly on the advertised object,
+  as Blueman and `bluetoothctl` do; only if BlueZ reports that object as gone
+  or unsupported does it fall back to `ConnectDevice` and pair the returned
+  path. The Nearby row is held briefly during a handoff so it does not vanish
+  mid-action. The `org.bluez.Agent1` implementation registers with
+  `KeyboardDisplay`, requests default-agent status only after `RegisterAgent`
+  succeeds, and treats `DisplayPinCode`/`DisplayPasskey` as immediate
+  notifications as BlueZ requires. No helper processes are spawned. The panel
+  does not manage BlueZ's connection
   lifecycle: it sends the user's request, then follows BlueZ's
   property/object signals for the resulting state. There is no custom busy
   retry, services polling, or automatic `Trusted` write; only the explicit
