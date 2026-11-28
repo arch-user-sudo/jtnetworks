@@ -24,8 +24,8 @@ It is a Wayland client only. There is no GTK, Qt, X11, or web view.
   actions. Clicking a saved row activates the stored profile without
   asking for the password again.
 - Live Bluetooth adapter and paired-device list from BlueZ, with
-  **CONNECT**, **DISCONNECT**, and **FORGET** actions. Connected devices
-  are trusted automatically.
+  **CONNECT**, **DISCONNECT**, and **FORGET** actions. **PAIR** on a new
+  device also trusts and connects it.
 - Asynchronous Wi-Fi scanning through libnm: the window stays responsive
   while NetworkManager scans.
 - Real radio toggles through libnm (Wi-Fi) and BlueZ's D-Bus API via
@@ -140,10 +140,9 @@ they are currently out of range. Clicking one activates its stored profile
 without asking for the password again; **FORGET** deletes that profile.
 
 Paired Bluetooth devices can be connected or disconnected from the row.
-A successful connection (or pairing) is followed automatically by a
-`Trusted` property change through D-Bus, and any already-connected
-untrusted device is trusted on the next state refresh. **FORGET** removes
-the pairing via `org.freedesktop.DBus.ObjectManager.RemoveDevice`.
+**PAIR** on a discovered device pairs it, writes `Trusted=true` through
+D-Bus, and then connects it. **FORGET** removes the pairing via
+`org.freedesktop.DBus.ObjectManager.RemoveDevice`.
 
 The `PAIR NEW` action starts real device discovery through BlueZ's
 `org.bluez.Adapter1.StartDiscovery` method. Discovered unpaired devices
@@ -206,31 +205,31 @@ make preview-bt
   `org.freedesktop.DBus.ObjectManager.GetManagedObjects` on the system
   bus, read through GDBus. Rows include paired, bonded, and connected
   devices; devices that are only advertising appear as **Nearby** while
-  discovery is active. Nearby rows offer **CONNECT**, **TRUST**, and
-  **PAIR**, so a device that allows unpaired GATT connections can be used
-  without bonding first. Paired rows also offer **TRUST** and show
-  `( trusted )` beside the device details when BlueZ reports `Trusted=true`.
-  BlueZ sometimes reports one physical device through more than one
-  object path; entries are collapsed by MAC address, preferring the
-  paired/bonded/connected row. Actions on paired rows call
-  `Device1.Connect`, `Device1.Disconnect`, `Properties.Set` for `Trusted`,
-  or `Adapter1.RemoveDevice` asynchronously. Nearby rows capture BlueZ's
-  `Address` and `AddressType` while advertising. Because low-power devices
-  often use temporary random addresses that disappear when scanning stops,
-  CONNECT stops discovery and calls `Adapter1.ConnectDevice` with the saved
-  address/type. PAIR calls `Device1.Pair` directly on the advertised object,
-  as Blueman and `bluetoothctl` do; only if BlueZ reports that object as gone
-  or unsupported does it fall back to `ConnectDevice` and pair the returned
-  path. The Nearby row is held briefly during a handoff so it does not vanish
+  discovery is active. Nearby rows offer **CONNECT** and **PAIR**, so a
+  device that allows unpaired GATT connections can be used without bonding
+  first. Paired rows show `( trusted )` beside the device details when BlueZ
+  reports `Trusted=true`. BlueZ sometimes reports one physical device through
+  more than one object path; entries are collapsed by MAC address, preferring
+  the paired/bonded/connected row. Actions on paired rows call
+  `Device1.Connect`, `Device1.Disconnect`, or `Adapter1.RemoveDevice`
+  asynchronously. Nearby rows capture BlueZ's `Address` and `AddressType`
+  while advertising. Because low-power devices often use temporary random
+  addresses that disappear when scanning stops, CONNECT stops discovery and
+  calls `Adapter1.ConnectDevice` with the saved address/type. PAIR calls
+  `Device1.Pair` directly on the advertised object, as Blueman and
+  `bluetoothctl` do; only if BlueZ reports that object as gone or unsupported
+  does it fall back to `ConnectDevice` and pair the returned path. After a
+  successful PAIR on a new device, the panel writes `Trusted=true` and then
+  calls `Device1.Connect`, so one click pairs, trusts, and connects it. The
+  Nearby row is held briefly during a handoff so it does not vanish
   mid-action. The `org.bluez.Agent1` implementation registers with
   `KeyboardDisplay`, requests default-agent status only after `RegisterAgent`
   succeeds, and treats `DisplayPinCode`/`DisplayPasskey` as immediate
   notifications as BlueZ requires. No helper processes are spawned. The panel
   does not manage BlueZ's connection
-  lifecycle: it sends the user's request, then follows BlueZ's
-  property/object signals for the resulting state. There is no custom busy
-  retry, services polling, or automatic `Trusted` write; only the explicit
-  TRUST button changes that property. Connect uses a
+  lifecycle beyond that explicit PAIR sequence: it sends the user's request,
+  then follows BlueZ's property/object signals for the resulting state. There
+  is no custom busy retry or services polling. Connect uses a
   60-second timeout and pairing a 120-second timeout. Relevant BlueZ
   property/object signals are coalesced into one refresh, so a burst of LE
   advertisement data does not repeatedly block the Wayland loop.

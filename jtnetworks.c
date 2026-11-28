@@ -27,8 +27,8 @@
  * client library) and Bluetooth through BlueZ's D-Bus API via GDBus. No
  * helper processes are spawned. State is read back after a change so the
  * panel reflects the real radios. Saved Wi-Fi profiles stay in the list
- * even when out of range, and connected Bluetooth devices are trusted
- * automatically.
+ * even when out of range, and pairing a new Bluetooth device also trusts
+ * and connects it.
  *
  * Palette from ~/JTLab/config.h:
  *   bg #030303, fg #FFFFFF, borders #404040,
@@ -141,7 +141,6 @@ static double WIN_H = WIN_H_DESIGN;
 #define ROW_ACTION_RIGHT_PAD 14.0
 #define ROW_ACTION_GAP 6.0
 #define ROW_ACTION_FORGET_W 56.0
-#define ROW_ACTION_TRUST_W   56.0
 #define ROW_ACTION_DISCONNECT_W 82.0
 
 #define TOGGLE_X (WIN_W - 120.0)
@@ -595,9 +594,15 @@ enum {
     BT_ACTION_DISCONNECT = 11,
     BT_ACTION_FORGET,
     BT_ACTION_CONNECT,
-    BT_ACTION_PAIR,
-    BT_ACTION_TRUST
+    BT_ACTION_PAIR
 };
+
+/* A PAIR click on a Nearby row chains these BlueZ calls in order. */
+typedef enum {
+    BT_PAIR_PHASE_PAIR = 0,
+    BT_PAIR_PHASE_TRUST,
+    BT_PAIR_PHASE_CONNECT
+} BtPairPhase;
 
 /* What the BlueZ agent is currently asking the user about. */
 typedef enum {
@@ -1766,9 +1771,9 @@ static void row_action_rect(int kind, double right, double y,
     (void)y;
 }
 
-/* Bluetooth rows have three actions: the main connect/disconnect slot on the
- * left, TRUST in the middle, and PAIR/FORGET on the right. Keeping this in one
- * helper makes painting and hit-testing use identical rectangles. */
+/* Bluetooth rows have two actions: the main connect/disconnect slot on the
+ * left and PAIR/FORGET on the right. Keeping this in one helper makes painting
+ * and hit-testing use identical rectangles. */
 static void bt_row_action_rect(int kind, double right, double y,
                                double *x, double *w)
 {
@@ -1776,13 +1781,9 @@ static void bt_row_action_rect(int kind, double right, double y,
     if (kind == BT_ACTION_PAIR || kind == BT_ACTION_FORGET) {
         *w = ROW_ACTION_FORGET_W;
         *x = right - *w;
-    } else if (kind == BT_ACTION_TRUST) {
-        *w = ROW_ACTION_TRUST_W;
-        *x = right - ROW_ACTION_FORGET_W - ROW_ACTION_GAP - *w;
     } else {
         *w = ROW_ACTION_DISCONNECT_W;
-        *x = right - ROW_ACTION_FORGET_W - ROW_ACTION_GAP -
-             ROW_ACTION_TRUST_W - ROW_ACTION_GAP - *w;
+        *x = right - ROW_ACTION_FORGET_W - ROW_ACTION_GAP - *w;
     }
 }
 
@@ -1811,8 +1812,6 @@ static void paint_row_action(cairo_t *cr, Ui *u, int row, int kind,
         label = "FORGET";
     else if (kind == BT_ACTION_PAIR)
         label = "PAIR";
-    else if (kind == BT_ACTION_TRUST)
-        label = "TRUST";
     else if (connect)
         label = "CONNECT";
     text_draw(cr, label, 7.2, 600, fg,
@@ -2025,8 +2024,6 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
             const char *label = "CONNECTING…";
             if (u->bt_action_kind == BT_ACTION_PAIR)
                 label = "PAIRING…";
-            else if (u->bt_action_kind == BT_ACTION_TRUST)
-                label = "TRUSTING…";
             else if (u->bt_action_kind == BT_ACTION_DISCONNECT)
                 label = "DISCONNECTING…";
             else if (u->bt_action_kind == BT_ACTION_FORGET)
@@ -2041,8 +2038,6 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
             if (found) {
                 bt_row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_CONNECT, ax, ay, aw);
-                bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
-                paint_row_action(cr, u, i, BT_ACTION_TRUST, ax, ay, aw);
                 bt_row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_PAIR, ax, ay, aw);
             } else {
@@ -2050,8 +2045,6 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
                                               BT_ACTION_CONNECT;
                 bt_row_action_rect(main_kind, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, main_kind, ax, ay, aw);
-                bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
-                paint_row_action(cr, u, i, BT_ACTION_TRUST, ax, ay, aw);
                 bt_row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_FORGET, ax, ay, aw);
             }
@@ -3232,6 +3225,7 @@ struct BtOp {
     char adapter_path[128];
     int from_found;
     int tried_connect_device;
+    int pair_phase;         /* BtPairPhase while chaining a Nearby PAIR */
     int on;
 };
 
@@ -3700,9 +3694,9 @@ static void bt_finish_op(BtOp *op, int ok, const char *detail)
         else if (kind == BT_ACTION_FORGET)
             snprintf(u->bt_msg, sizeof u->bt_msg, "Forgot %s", op->name);
         else if (kind == BT_ACTION_PAIR)
-            snprintf(u->bt_msg, sizeof u->bt_msg, "Paired with %s", op->name);
-        else if (kind == BT_ACTION_TRUST)
-            snprintf(u->bt_msg, sizeof u->bt_msg, "Trusted %s", op->name);
+            snprintf(u->bt_msg, sizeof u->bt_msg,
+                     op->from_found ? "Paired, trusted, and connected to %s" :
+                                      "Paired with %s", op->name);
         else
             snprintf(u->bt_msg, sizeof u->bt_msg, "Connected to %s", op->name);
         u->bt_msg_t = u->t;
@@ -3749,6 +3743,32 @@ static void bt_launch_op(App *a, BtOp *op);
 static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
                                  gpointer data);
 static void bt_start_connect_device(App *a, BtOp *op);
+static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data);
+
+/* A PAIR click on a new device is one user action, but BlueZ needs three calls.
+ * Keep the same BtOp so a cancel still aborts the whole chain. Trust is set
+ * before Connect so service authorization can be accepted without a prompt. */
+static int bt_pair_next_phase(App *a, BtOp *op)
+{
+    if (!bt_op_live(op))
+        return 0;
+
+    if (op->pair_phase == BT_PAIR_PHASE_PAIR) {
+        op->pair_phase = BT_PAIR_PHASE_TRUST;
+        bt_set_property(a->bt_bus, a->bt_cancel, op->path,
+                        BLUEZ_DEVICE_IFACE, "Trusted",
+                        g_variant_new_boolean(TRUE), bt_action_cb, op);
+        return 1;
+    } else if (op->pair_phase == BT_PAIR_PHASE_TRUST) {
+        op->pair_phase = BT_PAIR_PHASE_CONNECT;
+        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, op->path,
+                               BLUEZ_DEVICE_IFACE, "Connect", NULL, NULL,
+                               G_DBUS_CALL_FLAGS_NONE, BT_CONNECT_TIMEOUT_MS,
+                               a->bt_cancel, bt_action_cb, op);
+        return 1;
+    }
+    return 0;
+}
 
 /* A discovered object can be removed as soon as scanning stops, especially for
  * LE devices using temporary random addresses. Blueman pairs discovered
@@ -3774,9 +3794,12 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
     GVariant *reply = source ? g_dbus_connection_call_finish(
         G_DBUS_CONNECTION(source), result, &err) : NULL;
     char msg[256] = { 0 };
+    int pair_connect_phase = op->kind == BT_ACTION_PAIR &&
+                             op->pair_phase == BT_PAIR_PHASE_CONNECT;
     if (err && !(op->kind == BT_ACTION_PAIR &&
+                 op->pair_phase == BT_PAIR_PHASE_PAIR &&
                  strcasestr(err->message, "AlreadyExists")) &&
-                !(op->kind == BT_ACTION_CONNECT &&
+                !((op->kind == BT_ACTION_CONNECT || pair_connect_phase) &&
                   strcasestr(err->message, "AlreadyConnected")))
         snprintf(msg, sizeof msg, "%s", err->message);
     g_clear_error(&err);
@@ -3784,12 +3807,17 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
         g_variant_unref(reply);
 
     if (msg[0] && op->kind == BT_ACTION_PAIR && op->from_found &&
+        op->pair_phase == BT_PAIR_PHASE_PAIR &&
         !op->tried_connect_device && bt_pair_needs_connect_device(msg)) {
         op->a->ui.bt_found_hold = 1;
         stop_bt_discovery(op->a);
         bt_start_connect_device(op->a, op);
         return;
     }
+
+    if (!msg[0] && op->kind == BT_ACTION_PAIR && op->from_found &&
+        bt_pair_next_phase(op->a, op))
+        return;
 
     /* BlueZ owns the connection lifecycle. The footer only reports what the
      * method call returned; rows follow the later PropertiesChanged signals. */
@@ -4180,12 +4208,6 @@ static void bt_launch_op(App *a, BtOp *op)
         g_free(op);
         return;
     }
-    if (op->kind == BT_ACTION_TRUST) {
-        bt_set_property(a->bt_bus, a->bt_cancel, op->path,
-                        BLUEZ_DEVICE_IFACE, "Trusted",
-                        g_variant_new_boolean(TRUE), bt_action_cb, op);
-        return;
-    }
     if (op->kind == BT_ACTION_FORGET) {
         /* RemoveDevice is an Adapter1 method on the adapter object, not an
          * ObjectManager method on the root object. */
@@ -4244,6 +4266,7 @@ static void start_bt_action(App *a, int kind, int row)
     snprintf(op->adapter_path, sizeof op->adapter_path, "%s",
              u->bt_adapter_path);
     op->from_found = found ? 1 : 0;
+    op->pair_phase = BT_PAIR_PHASE_PAIR;
     a->bt_op = op;
     a->bt_pending++;
     u->bt_action_kind = kind;
@@ -6167,9 +6190,6 @@ static int hit_row_action(const Ui *u, int row, double x, double y)
             bt_row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
             if (x >= ax && x <= ax + aw)
                 return BT_ACTION_CONNECT;
-            bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
-            if (x >= ax && x <= ax + aw)
-                return BT_ACTION_TRUST;
             bt_row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
             if (x >= ax && x <= ax + aw)
                 return BT_ACTION_PAIR;
@@ -6182,9 +6202,6 @@ static int hit_row_action(const Ui *u, int row, double x, double y)
         bt_row_action_rect(main_kind, right, ay, &ax, &aw);
         if (x >= ax && x <= ax + aw)
             return main_kind;
-        bt_row_action_rect(BT_ACTION_TRUST, right, ay, &ax, &aw);
-        if (x >= ax && x <= ax + aw)
-            return BT_ACTION_TRUST;
         bt_row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
         if (x >= ax && x <= ax + aw)
             return BT_ACTION_FORGET;
