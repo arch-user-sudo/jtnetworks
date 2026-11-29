@@ -27,8 +27,8 @@
  * client library) and Bluetooth through BlueZ's D-Bus API via GDBus. No
  * helper processes are spawned. State is read back after a change so the
  * panel reflects the real radios. Saved Wi-Fi profiles stay in the list
- * even when out of range, and pairing a new Bluetooth device also trusts
- * and connects it.
+ * even when out of range, and pairing a new Bluetooth device uses the same
+ * one-shot BlueZ calls as Blueman: Pair, Trusted=true, then Connect.
  *
  * Palette from ~/JTLab/config.h:
  *   bg #030303, fg #FFFFFF, borders #404040,
@@ -119,6 +119,9 @@ static double WIN_H = WIN_H_DESIGN;
 #define HERO_DISCOVERABLE_X (HERO_STAT_X + 294.0)
 #define HERO_DISCOVERABLE_HIT_W 44.0
 #define HERO_DISCOVERABLE_HIT_H 20.0
+#define HERO_ADAPTER_HIT_Y (HERO_Y + 100.0)
+#define HERO_ADAPTER_HIT_W 132.0
+#define HERO_ADAPTER_HIT_H 36.0
 #define SECTION_Y 278.0
 #define LIST_Y 306.0
 #define ROW_H 54.0
@@ -141,6 +144,7 @@ static double WIN_H = WIN_H_DESIGN;
 #define ROW_ACTION_RIGHT_PAD 14.0
 #define ROW_ACTION_GAP 6.0
 #define ROW_ACTION_FORGET_W 56.0
+#define ROW_ACTION_TRUST_W 56.0
 #define ROW_ACTION_DISCONNECT_W 82.0
 
 #define TOGGLE_X (WIN_W - 120.0)
@@ -159,6 +163,28 @@ static double WIN_H = WIN_H_DESIGN;
 #define MODAL_BTN_Y (MODAL_Y + 174.0)
 #define MODAL_BTN_H 38.0
 #define MODAL_BTN_W 120.0
+
+/* Compact pairing popup. BlueZ can ask the agent while Device1.Connect is
+ * still in flight, so the request is drawn as a small card over the panel
+ * instead of the full Wi-Fi-style dialog. */
+#define PAIR_POPUP_W 360.0
+#define PAIR_POPUP_H 172.0
+#define PAIR_POPUP_X ((WIN_W - PAIR_POPUP_W) / 2.0)
+#define PAIR_POPUP_Y (WIN_H - PAIR_POPUP_H - 54.0)
+#define PAIR_POPUP_PAD 18.0
+#define PAIR_POPUP_FIELD_Y (PAIR_POPUP_Y + 80.0)
+#define PAIR_POPUP_FIELD_H 32.0
+#define PAIR_POPUP_BTN_Y (PAIR_POPUP_Y + 124.0)
+#define PAIR_POPUP_BTN_H 30.0
+#define PAIR_POPUP_BTN_W 96.0
+
+/* Adapter picker. Its top-left corner hangs just below the hero card. */
+#define BT_ADAPTER_CARD_Y (WIN_H - 100.0)
+#define BT_ADAPTER_CARD_H 46.0
+#define BT_PICKER_W 282.0
+#define BT_PICKER_HEADER_H 30.0
+#define BT_PICKER_ITEM_H 34.0
+#define BT_PICKER_PAD 5.0
 
 #define FONT_FAMILY "Liberation"
 
@@ -198,6 +224,7 @@ static double rainbow_start = 0.0;
 #define MAX_CANDIDATES 96
 #define MAX_BT   4
 #define MAX_BT_FOUND 8
+#define MAX_BT_ADAPTERS 8
 
 #define R_(h) ((((h) >> 16) & 0xFF) / 255.0)
 #define G_(h) ((((h) >> 8) & 0xFF) / 255.0)
@@ -594,7 +621,8 @@ enum {
     BT_ACTION_DISCONNECT = 11,
     BT_ACTION_FORGET,
     BT_ACTION_CONNECT,
-    BT_ACTION_PAIR
+    BT_ACTION_PAIR,
+    BT_ACTION_TRUST
 };
 
 /* A PAIR click on a Nearby row chains these BlueZ calls in order. */
@@ -612,7 +640,8 @@ typedef enum {
     PAIR_MODAL_CONFIRM,       /* RequestConfirmation — yes/no */
     PAIR_MODAL_DISPLAY_PIN,   /* DisplayPinCode  — show code, acknowledge */
     PAIR_MODAL_DISPLAY_PASSKEY,/* DisplayPasskey  — show code, acknowledge */
-    PAIR_MODAL_AUTHORIZE      /* RequestAuthorization / AuthorizeService */
+    PAIR_MODAL_AUTHORIZE,     /* RequestAuthorization — allow this device */
+    PAIR_MODAL_SERVICE        /* AuthorizeService — trust device + allow */
 } PairModalKind;
 
 typedef enum {
@@ -647,10 +676,20 @@ typedef struct {
 typedef struct BtOp BtOp;
 
 typedef struct {
+    char path[128];         /* /org/bluez/hciN */
+    char id[32];            /* hciN */
+    char name[96];          /* Adapter1 Alias / Name */
+    int powered;
+    int discoverable;
+    int discovering;
+} BtAdapter;
+
+typedef struct {
     char name[96];
     char mac[24];
     char addr_type[16];     /* BlueZ AddressType: public / random */
     char path[128];         /* BlueZ Device1 object path */
+    char adapter_path[128]; /* parent Adapter1 object path */
     DevKind kind;
     int connected;
     int trusted;
@@ -693,6 +732,13 @@ typedef struct {
     double wifi_msg_t;
     int wifi_msg_ok;
 
+    /* Every Adapter1 BlueZ exposes. The selected adapter is mirrored into the
+     * bt_* fields below so the actions/calls can stay adapter-agnostic. */
+    BtAdapter adapters[MAX_BT_ADAPTERS];
+    int adapter_count;
+    int adapter_sel;                /* index into adapters[], -1 when none */
+    char adapter_sel_path[128];     /* stable key across refreshes */
+
     char bt_name[96];
     char bt_adapter_id[32];         /* hciX, from the real BlueZ object path */
     char bt_adapter_path[128];
@@ -723,6 +769,8 @@ typedef struct {
     int hover_pair;
     int hover_enable;
     int hover_bt_discoverable;
+    int hover_bt_adapter;       /* hero ADAPTER stat */
+    int hover_bt_adapter_card;  /* bottom adapter card */
     int hover_row;       /* -1 none, otherwise visible row */
     int hover_row_action;     /* 0 none, 1 disconnect, 2 forget */
     int hover_row_action_idx; /* row containing the hovered action */
@@ -757,6 +805,11 @@ typedef struct {
     int hover_pair_cancel;
     int hover_pair_confirm;
 
+    /* Bluetooth adapter picker */
+    int bt_picker_open;
+    int bt_picker_from_card;
+    int bt_picker_item;        /* highlighted adapter, -1 none */
+
     double ptr_x;
     double ptr_y;
 } Ui;
@@ -770,6 +823,10 @@ static void update_cursor(struct App *a);
 static void paint_pair_modal(cairo_t *cr, Ui *u);
 static void paint_pair_caret(cairo_t *cr, Ui *u);
 static void bt_agent_cancel(struct App *a);
+static void bt_agent_close_display(struct App *a);
+static void bt_agent_maybe_close_display(struct App *a, const char *signal,
+                                         const char *path, GVariant *params);
+static void bt_agent_request_default(struct App *a);
 static void bt_agent_register(struct App *a);
 static void bt_agent_unregister(struct App *a);
 static void stop_bt_discovery(struct App *a);
@@ -1628,8 +1685,9 @@ static void paint_hero_bt(cairo_t *cr, Ui *u)
              u->bt_paired_total == 1 ? "device" : "devices");
     const char *discoverable = !on ? "—" :
                                (u->bt_discoverable ? "Yes" : "No");
-    hero_stat(cr, tx, "ADAPTER",
-              has_adapter ? u->bt_adapter_id : "None", a, 0);
+    const char *adapter_value = has_adapter ? u->bt_adapter_id : "None";
+    int adapter_hot = u->hover_bt_adapter || u->bt_picker_open;
+    hero_stat(cr, tx, "ADAPTER", adapter_value, a, adapter_hot);
     hero_stat(cr, tx + 148.0, "PAIRED",
               on ? paired : "—", a, 0);
     hero_stat(cr, tx + 294.0, "DISCOVERABLE", discoverable, a,
@@ -1771,19 +1829,37 @@ static void row_action_rect(int kind, double right, double y,
     (void)y;
 }
 
-/* Bluetooth rows have two actions: the main connect/disconnect slot on the
- * left and PAIR/FORGET on the right. Keeping this in one helper makes painting
- * and hit-testing use identical rectangles. */
-static void bt_row_action_rect(int kind, double right, double y,
-                               double *x, double *w)
+/* Connected rows get an extra TRUST slot. It is deliberately limited to
+ * connected devices: PAIR on a Nearby row already trusts and connects in one
+ * action, so unconnected rows keep their compact two-button layout. */
+static int bt_row_trust_visible(const Ui *u, int row)
+{
+    return u->tab == TAB_BLUETOOTH && row >= 0 && row < u->bt_count &&
+           u->bt[row].connected;
+}
+
+/* Bluetooth rows share one geometry helper so painting and hit-testing cannot
+ * drift: main connect/disconnect on the left, TRUST (connected only), then
+ * PAIR/FORGET at the right edge. */
+static void bt_row_action_rect(const Ui *u, int row, int kind, double right,
+                               double y, double *x, double *w)
 {
     (void)y;
-    if (kind == BT_ACTION_PAIR || kind == BT_ACTION_FORGET) {
+    if (kind == BT_ACTION_FORGET) {
+        *w = ROW_ACTION_FORGET_W;
+        *x = right - *w;
+    } else if (kind == BT_ACTION_TRUST) {
+        *w = ROW_ACTION_TRUST_W;
+        *x = right - ROW_ACTION_FORGET_W - ROW_ACTION_GAP - *w;
+    } else if (kind == BT_ACTION_PAIR) {
         *w = ROW_ACTION_FORGET_W;
         *x = right - *w;
     } else {
         *w = ROW_ACTION_DISCONNECT_W;
-        *x = right - ROW_ACTION_FORGET_W - ROW_ACTION_GAP - *w;
+        double used = ROW_ACTION_FORGET_W + ROW_ACTION_GAP;
+        if (bt_row_trust_visible(u, row))
+            used += ROW_ACTION_TRUST_W + ROW_ACTION_GAP;
+        *x = right - used - *w;
     }
 }
 
@@ -1812,6 +1888,8 @@ static void paint_row_action(cairo_t *cr, Ui *u, int row, int kind,
         label = "FORGET";
     else if (kind == BT_ACTION_PAIR)
         label = "PAIR";
+    else if (kind == BT_ACTION_TRUST)
+        label = "TRUST";
     else if (connect)
         label = "CONNECT";
     text_draw(cr, label, 7.2, 600, fg,
@@ -2028,6 +2106,8 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
                 label = "DISCONNECTING…";
             else if (u->bt_action_kind == BT_ACTION_FORGET)
                 label = "FORGETTING…";
+            else if (u->bt_action_kind == BT_ACTION_TRUST)
+                label = "TRUSTING…";
             text_draw(cr, label, 7.4, 600, C_ACCENT, 0.86,
                       LIST_RIGHT - 20.0, y + 29.0,
                       ALIGN_RIGHT, 0.8);
@@ -2036,46 +2116,64 @@ static void paint_bt_list(cairo_t *cr, Ui *u)
             double ay = y + ROW_ACTION_Y_OFF;
             double ax, aw;
             if (found) {
-                bt_row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
+                bt_row_action_rect(u, i, BT_ACTION_CONNECT, right, ay,
+                                   &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_CONNECT, ax, ay, aw);
-                bt_row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
+                bt_row_action_rect(u, i, BT_ACTION_PAIR, right, ay,
+                                   &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_PAIR, ax, ay, aw);
             } else {
                 int main_kind = d->connected ? BT_ACTION_DISCONNECT :
                                               BT_ACTION_CONNECT;
-                bt_row_action_rect(main_kind, right, ay, &ax, &aw);
+                bt_row_action_rect(u, i, main_kind, right, ay, &ax, &aw);
                 paint_row_action(cr, u, i, main_kind, ax, ay, aw);
-                bt_row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
+                if (bt_row_trust_visible(u, i)) {
+                    bt_row_action_rect(u, i, BT_ACTION_TRUST, right, ay,
+                                       &ax, &aw);
+                    paint_row_action(cr, u, i, BT_ACTION_TRUST, ax, ay, aw);
+                }
+                bt_row_action_rect(u, i, BT_ACTION_FORGET, right, ay,
+                                   &ax, &aw);
                 paint_row_action(cr, u, i, BT_ACTION_FORGET, ax, ay, aw);
             }
         }
     }
 }
 
+static int bt_adapter_card_visible(const Ui *u)
+{
+    if (!u->bt_on || u->bt_discovering || u->bt_count == 0 ||
+        u->bt_count >= MAX_BT)
+        return 0;
+    /* Same bottom pinning rule as the painter; the card must not cover rows. */
+    if (LIST_Y + u->bt_count * ROW_STRIDE > BT_ADAPTER_CARD_Y - 8.0)
+        return 0;
+    return 1;
+}
+
 static void paint_bt_adapter_card(cairo_t *cr, Ui *u)
 {
-    if (!u->bt_on || u->bt_count == 0 || u->bt_count >= 4)
+    if (!bt_adapter_card_visible(u))
         return;
 
-    /* Pin the card to the bottom of the list area rather than letting it
-     * float directly under the last row. */
-    double y = WIN_H - 54.0 - 46.0;
-    if (LIST_Y + u->bt_count * (ROW_H + ROW_GAP) > y - 8.0)
-        return;
+    double y = BT_ADAPTER_CARD_Y;
+    int hot = u->hover_bt_adapter_card || u->bt_picker_from_card;
 
-    rounded_rect(cr, CONTENT_X, y, LIST_W, 46.0, 10.0);
-    rgba(cr, C_CARD, 0.48);
+    rounded_rect(cr, CONTENT_X, y, LIST_W, BT_ADAPTER_CARD_H, 10.0);
+    rgba(cr, hot ? C_CARD_HI : C_CARD, hot ? 0.78 : 0.48);
     cairo_fill_preserve(cr);
-    rounded_rect(cr, CONTENT_X, y, LIST_W, 46.0, 10.0);
+    rounded_rect(cr, CONTENT_X, y, LIST_W, BT_ADAPTER_CARD_H, 10.0);
     cairo_set_line_width(cr, 1.0);
-    rgba(cr, C_BORDER, 0.30);
+    rgba(cr, hot ? C_ACCENT : C_BORDER, hot ? 0.65 : 0.30);
     cairo_stroke(cr);
 
     double tx = CONTENT_X + 18.0;
     text_draw(cr, "ADAPTER", 7.0, 600, C_FAINT, 0.8,
               tx, y + 10.0, ALIGN_LEFT, 1.2);
-    text_draw(cr, u->bt_adapter_id[0] ? u->bt_adapter_id : "None",
-              9.5, 600, C_DIM, 0.85, tx, y + 24.0, ALIGN_LEFT, 0.1);
+    const char *adapter = u->bt_adapter_id[0] ? u->bt_adapter_id : "None";
+    text_draw(cr, adapter, 9.5, 600,
+              hot ? C_ACCENT_HI : C_DIM, 0.85,
+              tx, y + 24.0, ALIGN_LEFT, 0.1);
 
     tx = CONTENT_X + 170.0;
     text_draw(cr, "CONTROLLER", 7.0, 600, C_FAINT, 0.8,
@@ -2090,6 +2188,96 @@ static void paint_bt_adapter_card(cairo_t *cr, Ui *u)
               u->bt_discoverable ? C_GREEN : C_DIM,
               u->bt_discoverable ? 0.88 : 0.75,
               tx, y + 24.0, ALIGN_RIGHT, 0.1);
+}
+
+static void bt_picker_rect(const Ui *u, double *ox, double *oy,
+                           double *ow, double *oh)
+{
+    double h = BT_PICKER_HEADER_H +
+               u->adapter_count * BT_PICKER_ITEM_H + 8.0;
+    /* Hang the menu from the hero card's bottom-left corner. The left edges
+     * line up exactly; the 5px pad is only the vertical gap below the card. */
+    double x = CONTENT_X;
+    double y = HERO_Y + HERO_H + BT_PICKER_PAD;
+    if (x + BT_PICKER_W > LIST_RIGHT)
+        x = LIST_RIGHT - BT_PICKER_W;
+    if (x < CONTENT_X)
+        x = CONTENT_X;
+    if (y + h > WIN_H - 48.0)
+        y = WIN_H - 48.0 - h;
+    if (y < 4.0)
+        y = 4.0;
+    *ox = x; *oy = y; *ow = BT_PICKER_W; *oh = h;
+}
+
+static void paint_bt_picker(cairo_t *cr, Ui *u)
+{
+    if (!u->bt_picker_open || u->adapter_count <= 0)
+        return;
+
+    double x, y, w, h;
+    bt_picker_rect(u, &x, &y, &w, &h);
+    cairo_save(cr);
+
+    rounded_rect(cr, x + 2.0, y + 3.0, w, h, 12.0);
+    rgba(cr, 0x000000, 0.42);
+    cairo_fill(cr);
+
+    rounded_rect(cr, x, y, w, h, 12.0);
+    rgba(cr, C_CARD, 0.98);
+    cairo_fill_preserve(cr);
+    rounded_rect(cr, x, y, w, h, 12.0);
+    cairo_set_line_width(cr, 1.0);
+    rgba(cr, C_BORDER, 0.72);
+    cairo_stroke(cr);
+
+    text_draw(cr, "BLUETOOTH ADAPTERS", 7.2, 600, C_FAINT, 0.84,
+              x + 14.0, y + 10.0, ALIGN_LEFT, 1.2);
+    char count[32];
+    snprintf(count, sizeof count, "%d available", u->adapter_count);
+    text_draw(cr, count, 7.2, 500, C_FAINT, 0.62,
+              x + w - 14.0, y + 10.0, ALIGN_RIGHT, 0.2);
+    line(cr, x + 10.0, y + BT_PICKER_HEADER_H - 1.0,
+         x + w - 10.0, y + BT_PICKER_HEADER_H - 1.0,
+         1.0, C_BORDER, 0.30);
+
+    for (int i = 0; i < u->adapter_count; i++) {
+        BtAdapter *ad = &u->adapters[i];
+        double iy = y + BT_PICKER_HEADER_H + i * BT_PICKER_ITEM_H;
+        int hot = u->bt_picker_item == i;
+        int selected = i == u->adapter_sel;
+
+        if (hot) {
+            rounded_rect(cr, x + 6.0, iy + 2.0, w - 12.0,
+                         BT_PICKER_ITEM_H - 4.0, 7.0);
+            rgba(cr, C_CARD_HI, 0.92);
+            cairo_fill(cr);
+        }
+        if (selected) {
+            rounded_rect(cr, x + 6.0, iy + 2.0, w - 12.0,
+                         BT_PICKER_ITEM_H - 4.0, 7.0);
+            rgba(cr, C_ACCENT, 0.14);
+            cairo_fill(cr);
+        }
+
+        dot(cr, x + 17.0, iy + BT_PICKER_ITEM_H / 2.0, 3.0,
+            ad->powered ? C_GREEN : C_FAINT,
+            ad->powered ? 0.88 : 0.45);
+        text_draw(cr, ad->id, 10.2, 600,
+                  selected ? C_ACCENT_HI : C_FG, selected ? 0.96 : 0.82,
+                  x + 28.0, iy + 6.0, ALIGN_LEFT, 0.1);
+        text_draw(cr, ad->name[0] ? ad->name : "BlueZ", 8.2, 400,
+                  C_DIM, 0.64, x + 28.0, iy + 20.0, ALIGN_LEFT, 0.15);
+
+        const char *state = selected ? "ACTIVE" :
+                            (ad->discovering ? "SCANNING" :
+                             (ad->powered ? "ON" : "OFF"));
+        text_draw(cr, state, 7.4, 600,
+                  selected ? C_ACCENT : (ad->powered ? C_GREEN : C_FAINT),
+                  selected ? 0.82 : 0.55,
+                  x + w - 14.0, iy + 13.0, ALIGN_RIGHT, 0.6);
+    }
+    cairo_restore(cr);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2437,9 +2625,9 @@ static void paint_bt_tab(cairo_t *cr, Ui *u)
         paint_bt_list(cr, u);
         cairo_restore(cr);
         paint_list_scrollbar(cr, u);
-        if (!u->bt_discovering)
-            paint_bt_adapter_card(cr, u);
+        paint_bt_adapter_card(cr, u);
     }
+    paint_bt_picker(cr, u);
 }
 
 static void paint_content(cairo_t *cr, Ui *u)
@@ -3032,11 +3220,13 @@ struct App {
 
     /* BlueZ pairing agent and discovery scheduling. */
     guint bt_agent_id;
+    int bt_agent_ok;            /* BlueZ accepted our Agent1 registration */
     GDBusNodeInfo *bt_agent_info;
     GDBusMethodInvocation *bt_agent_invocation; /* held while dialog is open */
+    char bt_agent_path[128];    /* device path for the held request */
     int bt_agent_display_only;  /* DisplayPinCode/Passkey: no agent reply held */
+    char bt_agent_display_path[128]; /* Blueman-style notification tracking */
     uint64_t bt_agent_gen;      /* ignores stale registration callbacks */
-    char bt_agent_path[128];
     double bt_poll_at;          /* periodic refresh while scanning */
     double bt_refresh_at;       /* coalesced refresh after BlueZ signals */
 
@@ -3219,12 +3409,9 @@ struct BtOp {
     App *a;
     int kind;               /* BT_ACTION_* or BT_OP_POWER */
     char name[96];
-    char mac[24];
-    char addr_type[16];
     char path[128];
-    char adapter_path[128];
+    char adapter_path[128]; /* parent adapter, for Adapter1.RemoveDevice */
     int from_found;
-    int tried_connect_device;
     int pair_phase;         /* BtPairPhase while chaining a Nearby PAIR */
     int on;
 };
@@ -3369,8 +3556,51 @@ static void bt_dev_drop(BtDev *arr, int *count, int idx)
     (*count)--;
 }
 
-/* GetManagedObjects gives us the adapter and every device in one D-Bus
- * round trip, replacing the old bluetoothctl show/devices parsing. */
+/* BlueZ reports a device's parent adapter as the Device1.Adapter property.
+ * Fall back to the object path prefix (and finally "/dev_" truncation) for
+ * older or partial property sets. */
+static void bt_device_adapter_path(const Ui *u, const char *path,
+                                   const char *property,
+                                   char *out, size_t n)
+{
+    if (!out || n == 0)
+        return;
+    out[0] = 0;
+    if (!path)
+        return;
+    if (property && property[0]) {
+        snprintf(out, n, "%s", property);
+        return;
+    }
+    for (int i = 0; i < u->adapter_count; i++) {
+        size_t len = strlen(u->adapters[i].path);
+        if (len > 0 && !strncmp(path, u->adapters[i].path, len) &&
+            path[len] == '/') {
+            snprintf(out, n, "%s", u->adapters[i].path);
+            return;
+        }
+    }
+    const char *dev = strstr(path, "/dev_");
+    if (dev && dev > path) {
+        size_t len = (size_t)(dev - path);
+        if (len >= n)
+            len = n - 1;
+        memcpy(out, path, len);
+        out[len] = 0;
+    }
+}
+
+static int bt_adapter_cmp(const void *x, const void *y)
+{
+    const BtAdapter *a = x;
+    const BtAdapter *b = y;
+    return g_ascii_strcasecmp(a->id, b->id);
+}
+
+/* GetManagedObjects gives us every adapter and device in one D-Bus round trip.
+ * Adapters are collected first so the device pass can filter to the adapter
+ * the user selected; the selected adapter is then mirrored into the existing
+ * bt_* fields used by the actions and header. */
 static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
 {
     if (!bus)
@@ -3389,10 +3619,77 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
     if (!result)
         return;
 
-    char adapter_path[128] = { 0 };
-    char adapter_id[32] = { 0 };
-    char alias[96] = { 0 };
-    gboolean powered = FALSE, discoverable = FALSE, discovering = FALSE;
+    BtAdapter adapters[MAX_BT_ADAPTERS];
+    memset(adapters, 0, sizeof adapters);
+    int ac = 0;
+
+    GVariantIter *objects = NULL;
+    g_variant_get(result, BLUEZ_MANAGED_OBJECTS_TYPE, &objects);
+    const char *path;
+    GVariantIter *ifaces;
+    /* Borrowed (&o/&s) strings avoid a free on every BlueZ signal. */
+    while (g_variant_iter_next(objects, "{&oa{sa{sv}}}", &path, &ifaces)) {
+        const char *iface;
+        GVariant *props;
+        while (g_variant_iter_next(ifaces, "{&s@a{sv}}", &iface, &props)) {
+            if (!g_strcmp0(iface, BLUEZ_ADAPTER_IFACE) &&
+                ac < MAX_BT_ADAPTERS) {
+                BtAdapter *ad = &adapters[ac++];
+                const char *name = NULL;
+                gboolean powered = FALSE, discoverable = FALSE;
+                gboolean discovering = FALSE;
+                snprintf(ad->path, sizeof ad->path, "%s", path);
+                const char *slash = strrchr(path, '/');
+                if (slash && slash[1])
+                    snprintf(ad->id, sizeof ad->id, "%s", slash + 1);
+                g_variant_lookup(props, "Powered", "b", &powered);
+                g_variant_lookup(props, "Discoverable", "b", &discoverable);
+                g_variant_lookup(props, "Discovering", "b", &discovering);
+                /* Prefer the user-set Alias, then BlueZ's Name. */
+                if (g_variant_lookup(props, "Name", "&s", &name) && name)
+                    snprintf(ad->name, sizeof ad->name, "%s", name);
+                name = NULL;
+                if (g_variant_lookup(props, "Alias", "&s", &name) &&
+                    name && name[0])
+                    snprintf(ad->name, sizeof ad->name, "%s", name);
+                ad->powered = powered ? 1 : 0;
+                ad->discoverable = discoverable ? 1 : 0;
+                ad->discovering = discovering ? 1 : 0;
+            }
+            g_variant_unref(props);
+        }
+        g_variant_iter_free(ifaces);
+    }
+    g_variant_iter_free(objects);
+
+    qsort(adapters, (size_t)ac, sizeof adapters[0], bt_adapter_cmp);
+    int sel = -1;
+    for (int i = 0; i < ac; i++)
+        if (!g_strcmp0(adapters[i].path, u->adapter_sel_path)) {
+            sel = i;
+            break;
+        }
+    if (sel < 0) {
+        /* First use prefers a powered adapter; later refreshes keep the
+         * user's choice even if it is powered off. */
+        for (int i = 0; i < ac; i++)
+            if (adapters[i].powered) {
+                sel = i;
+                break;
+            }
+        if (sel < 0 && ac > 0)
+            sel = 0;
+    }
+    memcpy(u->adapters, adapters, sizeof(BtAdapter) * (size_t)ac);
+    u->adapter_count = ac;
+    u->adapter_sel = sel;
+    if (sel >= 0)
+        snprintf(u->adapter_sel_path, sizeof u->adapter_sel_path,
+                 "%s", u->adapters[sel].path);
+    else
+        u->adapter_sel_path[0] = 0;
+    const char *sel_path = sel >= 0 ? u->adapters[sel].path : "";
+    int selected_discovering = sel >= 0 ? u->adapters[sel].discovering : 0;
 
     BtDev tmp[MAX_BT];
     BtDev found[MAX_BT_FOUND];
@@ -3402,33 +3699,23 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
     int fc = 0;
     int total = 0;
 
-    GVariantIter *objects = NULL;
+    objects = NULL;
     g_variant_get(result, BLUEZ_MANAGED_OBJECTS_TYPE, &objects);
-    const char *path;
-    GVariantIter *ifaces;
-    /* Borrowed (&o/&s) so the iterator does not allocate strings we would
-     * have to free on every BlueZ signal. */
     while (g_variant_iter_next(objects, "{&oa{sa{sv}}}", &path, &ifaces)) {
         const char *iface;
         GVariant *props;
         while (g_variant_iter_next(ifaces, "{&s@a{sv}}", &iface, &props)) {
-            if (!g_strcmp0(iface, BLUEZ_ADAPTER_IFACE)) {
-                const char *name = NULL;
-                g_variant_lookup(props, "Powered", "b", &powered);
-                g_variant_lookup(props, "Discoverable", "b", &discoverable);
-                g_variant_lookup(props, "Discovering", "b", &discovering);
-                /* Prefer the user-set Alias, then BlueZ's Name. */
-                if (g_variant_lookup(props, "Name", "&s", &name) && name)
-                    snprintf(alias, sizeof alias, "%s", name);
-                name = NULL;
-                if (g_variant_lookup(props, "Alias", "&s", &name) &&
-                    name && name[0])
-                    snprintf(alias, sizeof alias, "%s", name);
-                snprintf(adapter_path, sizeof adapter_path, "%s", path);
-                const char *slash = strrchr(path, '/');
-                if (slash && slash[1])
-                    snprintf(adapter_id, sizeof adapter_id, "%s", slash + 1);
-            } else if (!g_strcmp0(iface, BLUEZ_DEVICE_IFACE)) {
+            if (!g_strcmp0(iface, BLUEZ_DEVICE_IFACE)) {
+                const char *adapter_prop = NULL;
+                char dev_adapter[128];
+                g_variant_lookup(props, "Adapter", "&o", &adapter_prop);
+                bt_device_adapter_path(u, path, adapter_prop,
+                                       dev_adapter, sizeof dev_adapter);
+                if (!sel_path[0] || g_strcmp0(dev_adapter, sel_path)) {
+                    g_variant_unref(props);
+                    continue;
+                }
+
                 gboolean paired = FALSE, bonded = FALSE;
                 gboolean connected = FALSE, trusted = FALSE;
                 const char *addr = NULL, *addr_type = NULL;
@@ -3465,6 +3752,8 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
                                 snprintf(d->addr_type, sizeof d->addr_type,
                                          "%s", addr_type ? addr_type : "public");
                                 snprintf(d->path, sizeof d->path, "%s", path);
+                                snprintf(d->adapter_path,
+                                         sizeof d->adapter_path, "%s", sel_path);
                                 d->kind = guess_kind(d->name);
                                 if (d->kind == DEV_GENERIC)
                                     d->kind = guess_kind_icon(icon);
@@ -3476,7 +3765,7 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
                         int f = bt_dev_index(found, fc, addr);
                         if (f >= 0)
                             bt_dev_drop(found, &fc, f);
-                    } else if (u->bt_discovering && fc < MAX_BT_FOUND &&
+                    } else if (selected_discovering && fc < MAX_BT_FOUND &&
                                bt_dev_index(tmp, tc, addr) < 0 &&
                                bt_dev_index(found, fc, addr) < 0) {
                         /* While discovery is active, keep the unpaired,
@@ -3488,6 +3777,8 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
                         snprintf(d->addr_type, sizeof d->addr_type,
                                  "%s", addr_type ? addr_type : "public");
                         snprintf(d->path, sizeof d->path, "%s", path);
+                        snprintf(d->adapter_path, sizeof d->adapter_path,
+                                 "%s", sel_path);
                         d->kind = guess_kind(d->name);
                         if (d->kind == DEV_GENERIC)
                             d->kind = guess_kind_icon(icon);
@@ -3501,21 +3792,28 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
     g_variant_iter_free(objects);
     g_variant_unref(result);
 
-    u->bt_on = adapter_path[0] && powered ? 1 : 0;
-    u->bt_discoverable = discoverable ? 1 : 0;
-    /* BlueZ stops discovery on its own timeout (or another client can stop
-     * it).  Trust the adapter property so the header does not say SCANNING
-     * forever; ignore it while our own StartDiscovery is still in flight. */
-    if (!u->bt_discovery_pending && !u->bt_discovery_stopping)
-        u->bt_discovering = discovering ? 1 : 0;
-    snprintf(u->bt_adapter_id, sizeof u->bt_adapter_id, "%s", adapter_id);
-    if (adapter_path[0])
+    if (sel >= 0) {
+        u->bt_on = u->adapters[sel].powered ? 1 : 0;
+        u->bt_discoverable = u->adapters[sel].discoverable ? 1 : 0;
+        /* BlueZ stops discovery on its own timeout (or another client can
+         * stop it). Trust the property; ignore it while our own Start/Stop
+         *Discovery call is in flight. */
+        if (!u->bt_discovery_pending && !u->bt_discovery_stopping)
+            u->bt_discovering = selected_discovering ? 1 : 0;
+        snprintf(u->bt_adapter_id, sizeof u->bt_adapter_id, "%s",
+                 u->adapters[sel].id);
         snprintf(u->bt_name, sizeof u->bt_name, "%s",
-                 alias[0] ? alias : "BlueZ");
-    else
+                 u->adapters[sel].name[0] ? u->adapters[sel].name : "BlueZ");
+        snprintf(u->bt_adapter_path, sizeof u->bt_adapter_path, "%s",
+                 u->adapters[sel].path);
+    } else {
+        u->bt_on = 0;
+        u->bt_discoverable = 0;
+        u->bt_discovering = 0;
+        u->bt_adapter_id[0] = 0;
         u->bt_name[0] = 0;
-    snprintf(u->bt_adapter_path, sizeof u->bt_adapter_path, "%s",
-             adapter_path);
+        u->bt_adapter_path[0] = 0;
+    }
 
     memcpy(u->bt, tmp, sizeof(BtDev) * (size_t)tc);
     u->bt_count = tc;
@@ -3594,6 +3892,53 @@ static int bt_params_matter(const char *signal, GVariant *params)
     return matters;
 }
 
+/* Blueman closes a DisplayPinCode/DisplayPasskey notification as soon as the
+ * device becomes Paired or disconnects. BlueZ does not reliably send Agent1.Cancel
+ * for those display-only calls, so watch the same device properties here. Only
+ * display popups are touched: a held confirmation/pin request must wait for the
+ * user or BlueZ's own Cancel/Release. */
+static void bt_agent_maybe_close_display(App *a, const char *signal,
+                                         const char *path, GVariant *params)
+{
+    if (!a->bt_agent_display_only || !a->ui.pair_open ||
+        !a->bt_agent_display_path[0] || !path ||
+        strcmp(path, a->bt_agent_display_path))
+        return;
+    if (!g_strcmp0(signal, "InterfacesRemoved")) {
+        bt_agent_close_display(a);
+        return;
+    }
+    if (g_strcmp0(signal, "PropertiesChanged") || !params)
+        return;
+
+    const char *iface = NULL, *prop = NULL;
+    GVariantIter *changed = NULL, *invalidated = NULL;
+    GVariant *value = NULL;
+    int close = 0;
+
+    g_variant_get(params, "(&sa{sv}as)", &iface, &changed, &invalidated);
+    if (!g_strcmp0(iface, BLUEZ_DEVICE_IFACE)) {
+        while (g_variant_iter_next(changed, "{&sv}", &prop, &value)) {
+            if (!g_strcmp0(prop, "Paired")) {
+                gboolean paired = FALSE;
+                g_variant_get(value, "b", &paired);
+                if (paired)
+                    close = 1;
+            } else if (!g_strcmp0(prop, "Connected")) {
+                gboolean connected = TRUE;
+                g_variant_get(value, "b", &connected);
+                if (!connected)
+                    close = 1;
+            }
+            g_variant_unref(value);
+        }
+    }
+    g_variant_iter_free(changed);
+    g_variant_iter_free(invalidated);
+    if (close)
+        bt_agent_close_display(a);
+}
+
 /* BlueZ property/object signals keep the panel in sync with changes made
  * outside it, like libnm's signals do for Wi-Fi. A burst of changes schedules
  * one refresh on the next loop step instead of a synchronous D-Bus read per
@@ -3605,6 +3950,8 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
 {
     (void)bus; (void)sender; (void)path; (void)iface;
     App *a = user_data;
+
+    bt_agent_maybe_close_display(a, signal, path, params);
 
     if (!g_strcmp0(signal, "NameOwnerChanged") && params) {
         const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
@@ -3626,6 +3973,11 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
             a->ui.bt_adapter_path[0] = 0;
             a->ui.bt_adapter_id[0] = 0;
             a->ui.bt_name[0] = 0;
+            a->ui.adapter_count = 0;
+            a->ui.adapter_sel = -1;
+            a->ui.adapter_sel_path[0] = 0;
+            a->ui.bt_picker_open = 0;
+            a->ui.bt_picker_item = -1;
             bt_agent_cancel(a);
             update_hover(a);
             update_cursor(a);
@@ -3669,9 +4021,13 @@ static void bt_finish_op(BtOp *op, int ok, const char *detail)
     Ui *u = &a->ui;
     int kind = op->kind;
 
-    /* If pairing ended while an agent prompt was still open, dismiss it. */
-    if (u->pair_open)
-        bt_agent_cancel(a);
+    /* Never cancel a held agent prompt here. Device1.Connect can return while
+     * BlueZ is still asking for service authorization, so answering Canceled
+     * from this callback turns a valid keyboard connection into
+     * AuthenticationCanceled. BlueZ sends Agent1.Cancel/Release when a held
+     * prompt really needs to go away. Display-only popups are notifications,
+     * so Blueman-style they can close when their operation completes. */
+    bt_agent_close_display(a);
 
     if (a->bt_op == op)
         a->bt_op = NULL;
@@ -3693,12 +4049,30 @@ static void bt_finish_op(BtOp *op, int ok, const char *detail)
                      op->name);
         else if (kind == BT_ACTION_FORGET)
             snprintf(u->bt_msg, sizeof u->bt_msg, "Forgot %s", op->name);
+        else if (kind == BT_ACTION_TRUST)
+            snprintf(u->bt_msg, sizeof u->bt_msg, "Trusted %s", op->name);
         else if (kind == BT_ACTION_PAIR)
             snprintf(u->bt_msg, sizeof u->bt_msg,
                      op->from_found ? "Paired, trusted, and connected to %s" :
                                       "Paired with %s", op->name);
         else
             snprintf(u->bt_msg, sizeof u->bt_msg, "Connected to %s", op->name);
+        u->bt_msg_t = u->t;
+    } else if (detail && !detail[0]) {
+        /* Blueman does not show a connection failure for a canceled attempt.
+         * Keep the previous footer text instead of adding AuthenticationCanceled. */
+        u->bt_msg[0] = 0;
+    } else if (detail && strcasestr(detail, "AuthenticationFailed")) {
+        /* No popup plus auth failure means BlueZ had no usable Agent1 from us.
+         * Otherwise a keyboard usually needs the displayed code typed on the
+         * keyboard itself before BlueZ times out the pairing. */
+        u->bt_msg_ok = 0;
+        if (!a->bt_agent_ok)
+            snprintf(u->bt_msg, sizeof u->bt_msg,
+                     "Auth failed: pairing agent unavailable; restart Bluetooth.");
+        else
+            snprintf(u->bt_msg, sizeof u->bt_msg,
+                     "Auth failed: type the shown code on the keyboard, press Enter there.");
         u->bt_msg_t = u->t;
     } else {
         u->bt_msg_ok = 0;
@@ -3740,14 +4114,12 @@ static void bt_power_cb(GObject *source, GAsyncResult *result, gpointer data)
 }
 
 static void bt_launch_op(App *a, BtOp *op);
-static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
-                                 gpointer data);
-static void bt_start_connect_device(App *a, BtOp *op);
 static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data);
 
 /* A PAIR click on a new device is one user action, but BlueZ needs three calls.
- * Keep the same BtOp so a cancel still aborts the whole chain. Trust is set
- * before Connect so service authorization can be accepted without a prompt. */
+ * These are the same one-shot Device1/Properties calls Blueman uses; the panel
+ * folds its separate Pair/Trust/Connect steps into one button. Keeping the same
+ * BtOp lets a cancel abort the whole chain. */
 static int bt_pair_next_phase(App *a, BtOp *op)
 {
     if (!bt_op_live(op))
@@ -3770,17 +4142,12 @@ static int bt_pair_next_phase(App *a, BtOp *op)
     return 0;
 }
 
-/* A discovered object can be removed as soon as scanning stops, especially for
- * LE devices using temporary random addresses. Blueman pairs discovered
- * objects directly; use ConnectDevice only when that direct Pair says the
- * object is gone or the method is unavailable. */
-static int bt_pair_needs_connect_device(const char *msg)
+/* Blueman treats canceled connection attempts as a normal outcome and does not
+ * put the D-Bus Canceled text in its infobar. Do the same so an explicit reject
+ * does not leave a misleading "AuthenticationCanceled" failure in the footer. */
+static int bt_is_cancel_error(const char *msg)
 {
-    return msg && (strcasestr(msg, "UnknownObject") ||
-                   strcasestr(msg, "DoesNotExist") ||
-                   strcasestr(msg, "NoSuchDevice") ||
-                   strcasestr(msg, "NotSupported") ||
-                   strcasestr(msg, "UnknownMethod"));
+    return msg && (strcasestr(msg, "canceled") || strcasestr(msg, "cancelled"));
 }
 
 static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
@@ -3794,24 +4161,22 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
     GVariant *reply = source ? g_dbus_connection_call_finish(
         G_DBUS_CONNECTION(source), result, &err) : NULL;
     char msg[256] = { 0 };
+    int canceled = err && bt_is_cancel_error(err->message);
     int pair_connect_phase = op->kind == BT_ACTION_PAIR &&
                              op->pair_phase == BT_PAIR_PHASE_CONNECT;
-    if (err && !(op->kind == BT_ACTION_PAIR &&
-                 op->pair_phase == BT_PAIR_PHASE_PAIR &&
-                 strcasestr(err->message, "AlreadyExists")) &&
-                !((op->kind == BT_ACTION_CONNECT || pair_connect_phase) &&
-                  strcasestr(err->message, "AlreadyConnected")))
+    if (err && !canceled &&
+        !(op->kind == BT_ACTION_PAIR &&
+          op->pair_phase == BT_PAIR_PHASE_PAIR &&
+          strcasestr(err->message, "AlreadyExists")) &&
+        !((op->kind == BT_ACTION_CONNECT || pair_connect_phase) &&
+          strcasestr(err->message, "AlreadyConnected")))
         snprintf(msg, sizeof msg, "%s", err->message);
     g_clear_error(&err);
     if (reply)
         g_variant_unref(reply);
 
-    if (msg[0] && op->kind == BT_ACTION_PAIR && op->from_found &&
-        op->pair_phase == BT_PAIR_PHASE_PAIR &&
-        !op->tried_connect_device && bt_pair_needs_connect_device(msg)) {
-        op->a->ui.bt_found_hold = 1;
-        stop_bt_discovery(op->a);
-        bt_start_connect_device(op->a, op);
+    if (canceled) {
+        bt_finish_op(op, 0, "");
         return;
     }
 
@@ -3822,84 +4187,6 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
     /* BlueZ owns the connection lifecycle. The footer only reports what the
      * method call returned; rows follow the later PropertiesChanged signals. */
     bt_finish_op(op, !msg[0], msg[0] ? msg : NULL);
-}
-
-/* Nearby LE devices are often temporary D-Bus objects with random addresses.
- * StopDiscovery can remove them before Device1.Connect/Pair arrives, while
- * some adapters dislike connecting during an active scan. ConnectDevice takes
- * the address and address type we captured from the advertisement and lets
- * BlueZ create/reuse the object itself. */
-static void bt_start_connect_device(App *a, BtOp *op)
-{
-    op->tried_connect_device = 1;
-
-    GVariantBuilder props;
-    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&props, "{sv}", "Address",
-                          g_variant_new_string(op->mac));
-    g_variant_builder_add(&props, "{sv}", "AddressType",
-                          g_variant_new_string(op->addr_type[0] ?
-                                               op->addr_type : "public"));
-
-    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, op->adapter_path,
-                           BLUEZ_ADAPTER_IFACE, "ConnectDevice",
-                           g_variant_new("(a{sv})", &props),
-                           G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE,
-                           BT_CONNECT_TIMEOUT_MS, a->bt_cancel,
-                           bt_connect_device_cb, op);
-    g_variant_builder_clear(&props);
-}
-
-static void bt_connect_device_cb(GObject *source, GAsyncResult *result,
-                                 gpointer data)
-{
-    BtOp *op = data;
-    if (!bt_op_live(op)) {
-        g_free(op);
-        return;
-    }
-    GError *err = NULL;
-    GVariant *reply = source ? g_dbus_connection_call_finish(
-        G_DBUS_CONNECTION(source), result, &err) : NULL;
-    char msg[256] = { 0 };
-    if (err)
-        snprintf(msg, sizeof msg, "%s", err->message);
-
-    /* Older BlueZ builds may not expose the experimental ConnectDevice. */
-    if (err && (strcasestr(msg, "NotSupported") ||
-                strcasestr(msg, "UnknownMethod"))) {
-        g_clear_error(&err);
-        if (reply)
-            g_variant_unref(reply);
-        bt_launch_op(op->a, op);
-        return;
-    }
-    g_clear_error(&err);
-    if (msg[0]) {
-        if (reply)
-            g_variant_unref(reply);
-        bt_finish_op(op, 0, msg);
-        return;
-    }
-
-    const char *path = NULL;
-    if (reply)
-        g_variant_get(reply, "(o)", &path);
-    if (path && path[0])
-        snprintf(op->path, sizeof op->path, "%s", path);
-    if (reply)
-        g_variant_unref(reply);
-
-    if (op->kind == BT_ACTION_PAIR) {
-        g_dbus_connection_call(op->a->bt_bus, BLUEZ_SERVICE, op->path,
-                               BLUEZ_DEVICE_IFACE, "Pair", NULL, NULL,
-                               G_DBUS_CALL_FLAGS_NONE, BT_PAIR_TIMEOUT_MS,
-                               op->a->bt_cancel, bt_action_cb, op);
-        return;
-    }
-    /* ConnectDevice already established the ACL; BlueZ signals will turn the
-     * row into a real Paired/Connected entry. */
-    bt_finish_op(op, 1, NULL);
 }
 
 static void bt_cancel_op(App *a)
@@ -4201,6 +4488,108 @@ static void toggle_bt_discovery(App *a)
         start_bt_discovery(a);
 }
 
+/* ---- adapter picker ------------------------------------------------ */
+
+static void bt_picker_close(App *a)
+{
+    Ui *u = &a->ui;
+    if (!u->bt_picker_open && u->bt_picker_item < 0)
+        return;
+    u->bt_picker_open = 0;
+    u->bt_picker_from_card = 0;
+    u->bt_picker_item = -1;
+    update_hover(a);
+    update_cursor(a);
+    mark_dirty(a);
+}
+
+static void bt_picker_show(App *a, int from_card)
+{
+    Ui *u = &a->ui;
+    if (u->tab != TAB_BLUETOOTH || u->adapter_count <= 0 ||
+        u->connect_open || u->pair_open || a->bt_op)
+        return;
+    u->bt_picker_open = 1;
+    u->bt_picker_from_card = from_card ? 1 : 0;
+    u->bt_picker_item = u->adapter_sel;
+    update_hover(a);
+    update_cursor(a);
+    mark_dirty(a);
+}
+
+/* Changing adapters is a view switch, not a device action. Stop scanning on
+ * the old adapter before its path changes, then refresh so the device rows
+ * only contain devices owned by the newly selected adapter. */
+static void select_bt_adapter(App *a, int idx)
+{
+    Ui *u = &a->ui;
+    if (idx < 0 || idx >= u->adapter_count || a->bt_op) {
+        bt_picker_close(a);
+        return;
+    }
+    if (idx == u->adapter_sel) {
+        bt_picker_close(a);
+        return;
+    }
+
+    if (u->bt_discovering || u->bt_discovery_pending ||
+        u->bt_discovery_stopping)
+        stop_bt_discovery(a);
+    a->discovery_gen++;
+    a->discoverable_gen++;
+    u->bt_discovery_pending = 0;
+    u->bt_discovery_stopping = 0;
+
+    u->bt_found_hold = 0;
+    u->bt_found_hold_until = 0.0;
+    u->bt_found_count = 0;
+    u->list_scroll = 0.0;
+    u->list_scroll_target = 0.0;
+    u->bt_action_kind = BT_ACTION_NONE;
+    u->bt_action_row = -1;
+    u->bt_msg[0] = 0;
+
+    u->adapter_sel = idx;
+    snprintf(u->adapter_sel_path, sizeof u->adapter_sel_path, "%s",
+             u->adapters[idx].path);
+    read_bt(u, a->bt_bus, a->bt_cancel);
+    bt_picker_close(a);
+}
+
+static void bt_picker_key(App *a, uint32_t key)
+{
+    Ui *u = &a->ui;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(a->xkb_state, key + 8);
+
+    if (sym == XKB_KEY_Escape || sym == XKB_KEY_q || sym == XKB_KEY_Q) {
+        bt_picker_close(a);
+        return;
+    }
+    if (u->adapter_count <= 0)
+        return;
+
+    int item = u->bt_picker_item >= 0 ? u->bt_picker_item : u->adapter_sel;
+    if (sym == XKB_KEY_Up || sym == XKB_KEY_k || sym == XKB_KEY_K) {
+        item--;
+        if (item < 0)
+            item = u->adapter_count - 1;
+    } else if (sym == XKB_KEY_Down || sym == XKB_KEY_j ||
+               sym == XKB_KEY_J) {
+        item++;
+        if (item >= u->adapter_count)
+            item = 0;
+    } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+        select_bt_adapter(a, item);
+        return;
+    } else {
+        return;
+    }
+    u->bt_picker_item = item;
+    update_hover(a);
+    update_cursor(a);
+    mark_dirty(a);
+}
+
 /* Send the one-shot D-Bus method for a user action. BlueZ drives the rest. */
 static void bt_launch_op(App *a, BtOp *op)
 {
@@ -4208,10 +4597,19 @@ static void bt_launch_op(App *a, BtOp *op)
         g_free(op);
         return;
     }
+    if (op->kind == BT_ACTION_TRUST) {
+        /* Blueman's Trust action is just a Device1 property write. It is
+         * idempotent, so re-clicking TRUST on an already trusted device is
+         * harmless. */
+        bt_set_property(a->bt_bus, a->bt_cancel, op->path,
+                        BLUEZ_DEVICE_IFACE, "Trusted",
+                        g_variant_new_boolean(TRUE), bt_action_cb, op);
+        return;
+    }
     if (op->kind == BT_ACTION_FORGET) {
         /* RemoveDevice is an Adapter1 method on the adapter object, not an
          * ObjectManager method on the root object. */
-        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, a->ui.bt_adapter_path,
+        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, op->adapter_path,
                                BLUEZ_ADAPTER_IFACE, "RemoveDevice",
                                g_variant_new("(o)", op->path), NULL,
                                G_DBUS_CALL_FLAGS_NONE, BT_ACTION_TIMEOUT_MS,
@@ -4260,11 +4658,11 @@ static void start_bt_action(App *a, int kind, int row)
     op->a = a;
     op->kind = kind;
     snprintf(op->name, sizeof op->name, "%s", d->name);
-    snprintf(op->mac, sizeof op->mac, "%s", d->mac);
-    snprintf(op->addr_type, sizeof op->addr_type, "%s", d->addr_type);
     snprintf(op->path, sizeof op->path, "%s", d->path);
+    /* Forget is an Adapter1.RemoveDevice call, so carry the device's own
+     * parent adapter instead of assuming the currently selected one. */
     snprintf(op->adapter_path, sizeof op->adapter_path, "%s",
-             u->bt_adapter_path);
+             d->adapter_path[0] ? d->adapter_path : u->bt_adapter_path);
     op->from_found = found ? 1 : 0;
     op->pair_phase = BT_PAIR_PHASE_PAIR;
     a->bt_op = op;
@@ -4274,19 +4672,23 @@ static void start_bt_action(App *a, int kind, int row)
     u->bt_msg[0] = 0;
     mark_dirty(a);
 
-    if (found && kind == BT_ACTION_CONNECT) {
-        /* Capture the row before stopping the scan: BlueZ may drop the
-         * temporary object as soon as discovery ends. ConnectDevice below
-         * reconnects from the saved address/address type. */
+    if (found) {
+        /* BlueZ can replace an advertising object with a connected/paired one
+         * mid-action. Hold the row until the call finishes; it is dropped as
+         * soon as a real row for the same MAC appears. */
         u->bt_found_hold = 1;
-        stop_bt_discovery(a);
-        bt_start_connect_device(a, op);
-    } else {
-        /* Pair goes straight to Device1.Pair on the object BlueZ advertised,
-         * like Blueman and bluetoothctl. bt_action_cb falls back to
-         * ConnectDevice only if that object has already disappeared. */
-        bt_launch_op(a, op);
     }
+    /* Keep our agent default right before Pair/Connect. Another Bluetooth UI
+     * can take the default role, which also resets the adapter IO capability
+     * and makes BlueZ choose a no-prompt path. Both calls go over the same
+     * D-Bus connection, so BlueZ processes RequestDefaultAgent first. */
+    if (kind == BT_ACTION_PAIR || kind == BT_ACTION_CONNECT)
+        bt_agent_request_default(a);
+
+    /* Pair and Connect both go straight to the Device1 object BlueZ already
+     * published. Blueman does the same and never stops discovery for an
+     * action, so the object stays valid while the request is in flight. */
+    bt_launch_op(a, op);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4312,19 +4714,25 @@ static const char *pair_prompt(PairModalKind kind)
     case PAIR_MODAL_PIN:             return "Enter the PIN shown on the device.";
     case PAIR_MODAL_PASSKEY:         return "Enter the passkey shown on the device.";
     case PAIR_MODAL_CONFIRM:         return "Confirm this code matches the device.";
-    case PAIR_MODAL_DISPLAY_PIN:     return "Enter this PIN on the device.";
-    case PAIR_MODAL_DISPLAY_PASSKEY: return "Enter this passkey on the device.";
+    case PAIR_MODAL_DISPLAY_PIN:     return "Type this PIN on the device, then press Enter there.";
+    case PAIR_MODAL_DISPLAY_PASSKEY: return "Type this passkey on the device, then press Enter there.";
     case PAIR_MODAL_AUTHORIZE:       return "Allow this device to pair?";
+    case PAIR_MODAL_SERVICE:         return "Trust this device and allow service?";
     default:                         return "";
     }
 }
 
 static const char *pair_button_label(PairModalKind kind)
 {
-    if (kind == PAIR_MODAL_PIN || kind == PAIR_MODAL_PASSKEY)
+    if (kind == PAIR_MODAL_PIN || kind == PAIR_MODAL_PASSKEY ||
+        kind == PAIR_MODAL_CONFIRM)
         return "PAIR";
     if (kind == PAIR_MODAL_DISPLAY_PIN || kind == PAIR_MODAL_DISPLAY_PASSKEY)
-        return "OK";
+        return "DONE";
+    if (kind == PAIR_MODAL_AUTHORIZE)
+        return "ALLOW";
+    if (kind == PAIR_MODAL_SERVICE)
+        return "ALWAYS";
     return "CONFIRM";
 }
 
@@ -4346,12 +4754,33 @@ static void pair_modal_clear(Ui *u)
     u->hover_pair_confirm = 0;
 }
 
+/* DisplayPinCode/DisplayPasskey have no held D-Bus reply, so this only removes
+ * the informational popup. Blueman does the same when the device pairs or
+ * disconnects; it must never answer Canceled for these methods. */
+static void bt_agent_close_display(App *a)
+{
+    Ui *u = &a->ui;
+    if (!a->bt_agent_display_only || !u->pair_open)
+        return;
+    a->bt_agent_display_only = 0;
+    a->bt_agent_display_path[0] = 0;
+    pair_modal_clear(u);
+    update_hover(a);
+    update_cursor(a);
+    mark_dirty(a);
+}
+
 static void pair_modal_open(App *a, PairModalKind kind,
                             const char *path, const char *code)
 {
     Ui *u = &a->ui;
-    if (u->pair_open || u->connect_open)
+    /* A pairing request can arrive while a Wi-Fi password dialog is open, or
+     * while our own Device1.Connect is still in flight. The compact popup is
+     * higher priority and is painted on top; closing it restores the dialog
+     * underneath. */
+    if (u->pair_open)
         return;
+    bt_picker_close(a);
     const char *name = find_bt_name(u, path);
     u->pair_open = 1;
     u->pair_kind = kind;
@@ -4371,111 +4800,120 @@ static void paint_pair_modal(cairo_t *cr, Ui *u)
     if (!u->pair_open)
         return;
 
-    /* Dim the panel so the dialog reads as a modal layer. */
-    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.62);
-    cairo_paint(cr);
+    /* A small card, not a full-screen modal: BlueZ may ask while Connect is
+     * still running, and any Wi-Fi dialog underneath must stay visible. */
+    double x = PAIR_POPUP_X;
+    double y = PAIR_POPUP_Y;
+    double w = PAIR_POPUP_W;
+    double h = PAIR_POPUP_H;
+    double pad = PAIR_POPUP_PAD;
 
-    double x = MODAL_X;
-    double y = MODAL_Y;
-    double w = MODAL_W;
-    double h = MODAL_H;
-
-    rounded_rect(cr, x + 4.0, y + 10.0, w, h, 15.0);
-    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.55);
+    rounded_rect(cr, x + 3.0, y + 6.0, w, h, 13.0);
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.48);
     cairo_fill(cr);
 
-    rounded_rect(cr, x, y, w, h, 15.0);
-    rgba(cr, C_CARD_HI, 0.99);
+    rounded_rect(cr, x, y, w, h, 13.0);
+    rgba(cr, C_CARD_HI, 0.985);
     cairo_fill_preserve(cr);
-    rounded_rect(cr, x, y, w, h, 15.0);
+    rounded_rect(cr, x, y, w, h, 13.0);
     cairo_set_line_width(cr, 1.0);
-    rgba(cr, C_BORDER, 0.72);
+    rgba(cr, C_BORDER, 0.78);
     cairo_stroke(cr);
 
-    line(cr, x + 22.0, y + 0.5, x + w - 22.0, y + 0.5,
-         1.2, C_ACCENT, 0.55);
+    line(cr, x + pad, y + 0.5, x + w - pad, y + 0.5,
+         1.2, C_ACCENT, 0.62);
 
-    text_draw(cr, "BLUETOOTH PAIRING", 7.8, 600, C_ACCENT, 0.86,
-              x + MODAL_PAD, y + 20.0, ALIGN_LEFT, 1.8);
+    text_draw(cr, "PAIRING REQUEST", 7.5, 600, C_ACCENT, 0.92,
+              x + pad, y + 17.0, ALIGN_LEFT, 1.4);
 
     cairo_save(cr);
-    cairo_rectangle(cr, x + MODAL_PAD, y + 34.0,
-                    w - MODAL_PAD * 2.0, 24.0);
+    cairo_rectangle(cr, x + pad, y + 26.0, w - pad * 2.0, 22.0);
     cairo_clip(cr);
-    text_draw(cr, u->pair_device, 15.0, 600, C_FG, 0.97,
-              x + MODAL_PAD, y + 37.0, ALIGN_LEFT, 0.0);
+    text_draw(cr, u->pair_device, 13.0, 600, C_FG, 0.97,
+              x + pad, y + 39.0, ALIGN_LEFT, 0.0);
     cairo_restore(cr);
 
-    text_draw(cr, pair_prompt(u->pair_kind), 8.3, 400, C_DIM, 0.68,
-              x + MODAL_PAD, y + 63.0, ALIGN_LEFT, 0.2);
+    text_draw(cr, pair_prompt(u->pair_kind), 8.1, 400, C_DIM, 0.76,
+              x + pad, y + 61.0, ALIGN_LEFT, 0.12);
 
-    double fx = x + MODAL_PAD;
-    double fy = MODAL_FIELD_Y;
-    double fw = w - MODAL_PAD * 2.0;
-    double fh = MODAL_FIELD_H;
-
-    rounded_rect(cr, fx, fy, fw, fh, 9.0);
-    rgba(cr, C_TRACK, 0.92);
-    cairo_fill_preserve(cr);
-    rounded_rect(cr, fx, fy, fw, fh, 9.0);
-    cairo_set_line_width(cr, 1.0);
-    rgba(cr, u->hover_pair_field || pair_wants_entry(u->pair_kind) ?
-         C_ACCENT : C_BORDER, u->hover_pair_field ? 0.62 : 0.46);
-    cairo_stroke(cr);
-
-    cairo_save(cr);
-    cairo_rectangle(cr, fx + 2.0, fy + 2.0, fw - 4.0, fh - 4.0);
-    cairo_clip(cr);
     if (pair_wants_entry(u->pair_kind)) {
+        double fx = x + pad;
+        double fy = PAIR_POPUP_FIELD_Y;
+        double fw = w - pad * 2.0;
+        double fh = PAIR_POPUP_FIELD_H;
+
+        rounded_rect(cr, fx, fy, fw, fh, 8.0);
+        rgba(cr, C_TRACK, 0.94);
+        cairo_fill_preserve(cr);
+        rounded_rect(cr, fx, fy, fw, fh, 8.0);
+        cairo_set_line_width(cr, 1.0);
+        rgba(cr, C_ACCENT, u->hover_pair_field ? 0.72 : 0.52);
+        cairo_stroke(cr);
+
+        cairo_save(cr);
+        cairo_rectangle(cr, fx + 2.0, fy + 2.0, fw - 4.0, fh - 4.0);
+        cairo_clip(cr);
         if (u->pair_entry[0]) {
             char masked[128];
             connect_password_mask(u->pair_entry, masked, sizeof masked);
-            text_draw(cr, masked, 10.5, 500, C_FG, 0.88,
-                      fx + 14.0, fy + 12.0, ALIGN_LEFT, 0.35);
+            text_draw(cr, masked, 10.2, 500, C_FG, 0.9,
+                      fx + 12.0, fy + 10.0, ALIGN_LEFT, 0.3);
         } else {
             text_draw(cr, u->pair_kind == PAIR_MODAL_PASSKEY ?
-                      "Passkey" : "PIN", 9.6, 400, C_FAINT, 0.58,
-                      fx + 18.0, fy + 13.0, ALIGN_LEFT, 0.12);
+                      "Passkey" : "PIN", 9.3, 400, C_FAINT, 0.6,
+                      fx + 14.0, fy + 10.0, ALIGN_LEFT, 0.1);
         }
-    } else {
+        cairo_restore(cr);
+    } else if (u->pair_kind == PAIR_MODAL_CONFIRM ||
+               u->pair_kind == PAIR_MODAL_DISPLAY_PIN ||
+               u->pair_kind == PAIR_MODAL_DISPLAY_PASSKEY) {
         text_draw(cr, u->pair_code[0] ? u->pair_code : "—",
-                  18.0, 600, C_ACCENT, 0.95,
-                  fx + fw / 2.0, fy + 7.0, ALIGN_CENTER, 2.4);
+                  15.0, 600, C_ACCENT, 0.96,
+                  x + w / 2.0, y + 84.0, ALIGN_CENTER, 1.9);
+    } else if (u->pair_code[0]) {
+        char svc[160];
+        snprintf(svc, sizeof svc, "Service: %s", u->pair_code);
+        cairo_save(cr);
+        cairo_rectangle(cr, x + pad, y + 78.0, w - pad * 2.0, 18.0);
+        cairo_clip(cr);
+        text_draw(cr, svc, 7.8, 400, C_DIM, 0.68,
+                  x + pad, y + 83.0, ALIGN_LEFT, 0.1);
+        cairo_restore(cr);
     }
-    cairo_restore(cr);
 
     if (u->pair_msg[0])
-        text_draw(cr, u->pair_msg, 7.9, 500, C_RED, 0.78,
-                  x + MODAL_PAD, y + 151.0, ALIGN_LEFT, 0.15);
+        text_draw(cr, u->pair_msg, 7.6, 500, C_RED, 0.84,
+                  x + pad, y + 111.0, ALIGN_LEFT, 0.1);
 
-    double by = MODAL_BTN_Y;
-    double bh = MODAL_BTN_H;
-    double bw = MODAL_BTN_W;
-    double bx2 = x + w - MODAL_PAD - bw;
+    double by = PAIR_POPUP_BTN_Y;
+    double bh = PAIR_POPUP_BTN_H;
+    double bw = PAIR_POPUP_BTN_W;
+    double bx1 = x + pad;
+    double bx2 = x + w - pad - bw;
 
-    rounded_rect(cr, x + MODAL_PAD, by, bw, bh, 8.0);
-    rgba(cr, u->hover_pair_cancel ? C_CARD_HI : C_CARD, 0.95);
+    rounded_rect(cr, bx1, by, bw, bh, 8.0);
+    rgba(cr, u->hover_pair_cancel ? C_CARD_HI : C_CARD, 0.96);
     cairo_fill_preserve(cr);
-    rounded_rect(cr, x + MODAL_PAD, by, bw, bh, 8.0);
+    rounded_rect(cr, bx1, by, bw, bh, 8.0);
     cairo_set_line_width(cr, 1.0);
-    rgba(cr, C_BORDER, 0.52);
+    rgba(cr, C_BORDER, 0.58);
     cairo_stroke(cr);
-    text_draw(cr, "CANCEL", 8.2, 600, C_DIM, 0.86,
-              x + MODAL_PAD + bw / 2.0, by + 13.0, ALIGN_CENTER, 1.3);
+    text_draw(cr, "CANCEL", 8.0, 600, C_DIM, 0.88,
+              bx1 + bw / 2.0, by + 10.0, ALIGN_CENTER, 1.2);
 
     rounded_rect(cr, bx2, by, bw, bh, 8.0);
-    rgba(cr, u->hover_pair_confirm ? C_ACCENT_HI : C_ACCENT, 0.94);
+    rgba(cr, u->hover_pair_confirm ? C_ACCENT_HI : C_ACCENT, 0.95);
     cairo_fill_preserve(cr);
     rounded_rect(cr, bx2, by, bw, bh, 8.0);
     cairo_set_line_width(cr, 1.0);
-    rgba(cr, C_ACCENT, 0.72);
+    rgba(cr, C_ACCENT, 0.75);
     cairo_stroke(cr);
-    text_draw(cr, pair_button_label(u->pair_kind), 8.2, 600, C_ON_ACCENT, 0.96,
-              bx2 + bw / 2.0, by + 13.0, ALIGN_CENTER, 1.3);
+    text_draw(cr, pair_button_label(u->pair_kind), 8.0, 600, C_ON_ACCENT, 0.97,
+              bx2 + bw / 2.0, by + 10.0, ALIGN_CENTER, 1.2);
 
-    text_draw(cr, "ENTER confirms · ESC cancels", 7.3, 500,
-              C_FAINT, 0.48, x + w / 2.0, y + h - 19.0,
-              ALIGN_CENTER, 0.35);
+    text_draw(cr, "ENTER confirm · ESC cancel", 7.0, 500,
+              C_FAINT, 0.5, x + w / 2.0, y + h - 9.0,
+              ALIGN_CENTER, 0.25);
 }
 
 static void paint_pair_caret(cairo_t *cr, Ui *u)
@@ -4489,17 +4927,17 @@ static void paint_pair_caret(cairo_t *cr, Ui *u)
     if (phase >= 0.53)
         return;
 
-    double fx = MODAL_X + MODAL_PAD;
-    double fy = MODAL_FIELD_Y;
-    double fw = MODAL_W - MODAL_PAD * 2.0;
-    double fh = MODAL_FIELD_H;
-    double text_x = fx + 14.0;
+    double fx = PAIR_POPUP_X + PAIR_POPUP_PAD;
+    double fy = PAIR_POPUP_FIELD_Y;
+    double fw = PAIR_POPUP_W - PAIR_POPUP_PAD * 2.0;
+    double fh = PAIR_POPUP_FIELD_H;
+    double text_x = fx + 12.0;
 
     double width = 0.0;
     if (u->pair_entry[0]) {
         char masked[128];
         connect_password_mask(u->pair_entry, masked, sizeof masked);
-        width = text_width(cr, masked, 10.5, 500, 0.35);
+        width = text_width(cr, masked, 10.2, 500, 0.3);
     }
 
     double cx = text_x + (width > 0.0 ? width + 2.0 : 0.0);
@@ -4510,7 +4948,7 @@ static void paint_pair_caret(cairo_t *cr, Ui *u)
     cairo_save(cr);
     cairo_rectangle(cr, fx + 2.0, fy + 2.0, fw - 4.0, fh - 4.0);
     cairo_clip(cr);
-    line(cr, cx, fy + 13.0, cx, fy + 31.0, 1.4, C_ACCENT_HI, 0.95);
+    line(cr, cx, fy + 8.0, cx, fy + 24.0, 1.4, C_ACCENT_HI, 0.95);
     cairo_restore(cr);
 }
 
@@ -4520,12 +4958,24 @@ static void bt_agent_cancel(App *a)
 {
     Ui *u = &a->ui;
     a->bt_agent_display_only = 0;
+    a->bt_agent_display_path[0] = 0;
+
+    /* Match Blueman's replies: typed PIN/passkey and service authorization
+     * denials are Rejected; confirmation/authorization denials are Canceled. */
+    const char *error = "org.bluez.Error.Canceled";
+    const char *message = "Pairing canceled";
+    if (u->pair_open &&
+        (u->pair_kind == PAIR_MODAL_PIN || u->pair_kind == PAIR_MODAL_PASSKEY ||
+         u->pair_kind == PAIR_MODAL_SERVICE)) {
+        error = "org.bluez.Error.Rejected";
+        message = "Pairing rejected";
+    }
     if (a->bt_agent_invocation) {
         g_dbus_method_invocation_return_dbus_error(
-            a->bt_agent_invocation, "org.bluez.Error.Canceled",
-            "Pairing canceled");
+            a->bt_agent_invocation, error, message);
         a->bt_agent_invocation = NULL;
     }
+    a->bt_agent_path[0] = 0;
     if (u->pair_open) {
         pair_modal_clear(u);
         update_hover(a);
@@ -4544,11 +4994,7 @@ static void bt_agent_submit(App *a)
      * void reply when the dialog opened. Dismissing the dialog must not send
      * a second reply or hold up a later RequestConfirmation. */
     if (a->bt_agent_display_only) {
-        a->bt_agent_display_only = 0;
-        pair_modal_clear(u);
-        update_hover(a);
-        update_cursor(a);
-        mark_dirty(a);
+        bt_agent_close_display(a);
         return;
     }
 
@@ -4563,6 +5009,14 @@ static void bt_agent_submit(App *a)
         return;
     }
 
+    /* Blueman's "Always accept" action marks the device Trusted before it
+     * answers AuthorizeService. Our compact popup uses ALWAYS for that same
+     * action, so remember the device path when the request arrived. */
+    if (kind == PAIR_MODAL_SERVICE && a->bt_bus && a->bt_agent_path[0])
+        bt_set_property(a->bt_bus, a->bt_cancel, a->bt_agent_path,
+                        BLUEZ_DEVICE_IFACE, "Trusted",
+                        g_variant_new_boolean(TRUE), bt_ignore_cb, NULL);
+
     if (kind == PAIR_MODAL_PIN) {
         g_dbus_method_invocation_return_value(
             inv, g_variant_new("(s)", u->pair_entry));
@@ -4575,6 +5029,7 @@ static void bt_agent_submit(App *a)
     }
 
     a->bt_agent_invocation = NULL;
+    a->bt_agent_path[0] = 0;
     pair_modal_clear(u);
     update_hover(a);
     update_cursor(a);
@@ -4583,34 +5038,32 @@ static void bt_agent_submit(App *a)
 
 /* ---- pairing dialog hit tests ------------------------------------- */
 
-static int hit_pair_card(double x, double y)
-{
-    return x >= MODAL_X && x <= MODAL_X + MODAL_W &&
-           y >= MODAL_Y && y <= MODAL_Y + MODAL_H;
-}
-
 static int hit_pair_field(App *a, double x, double y)
 {
     return a->ui.pair_open && pair_wants_entry(a->ui.pair_kind) &&
-           x >= MODAL_X + MODAL_PAD &&
-           x <= MODAL_X + MODAL_W - MODAL_PAD &&
-           y >= MODAL_FIELD_Y && y <= MODAL_FIELD_Y + MODAL_FIELD_H;
+           x >= PAIR_POPUP_X + PAIR_POPUP_PAD &&
+           x <= PAIR_POPUP_X + PAIR_POPUP_W - PAIR_POPUP_PAD &&
+           y >= PAIR_POPUP_FIELD_Y &&
+           y <= PAIR_POPUP_FIELD_Y + PAIR_POPUP_FIELD_H;
 }
 
 static int hit_pair_cancel(App *a, double x, double y)
 {
     return a->ui.pair_open &&
-           x >= MODAL_X + MODAL_PAD &&
-           x <= MODAL_X + MODAL_PAD + MODAL_BTN_W &&
-           y >= MODAL_BTN_Y && y <= MODAL_BTN_Y + MODAL_BTN_H;
+           x >= PAIR_POPUP_X + PAIR_POPUP_PAD &&
+           x <= PAIR_POPUP_X + PAIR_POPUP_PAD + PAIR_POPUP_BTN_W &&
+           y >= PAIR_POPUP_BTN_Y &&
+           y <= PAIR_POPUP_BTN_Y + PAIR_POPUP_BTN_H;
 }
 
 static int hit_pair_confirm(App *a, double x, double y)
 {
-    double bx = MODAL_X + MODAL_W - MODAL_PAD - MODAL_BTN_W;
+    double bx = PAIR_POPUP_X + PAIR_POPUP_W - PAIR_POPUP_PAD -
+                PAIR_POPUP_BTN_W;
     return a->ui.pair_open &&
-           x >= bx && x <= bx + MODAL_BTN_W &&
-           y >= MODAL_BTN_Y && y <= MODAL_BTN_Y + MODAL_BTN_H;
+           x >= bx && x <= bx + PAIR_POPUP_BTN_W &&
+           y >= PAIR_POPUP_BTN_Y &&
+           y <= PAIR_POPUP_BTN_Y + PAIR_POPUP_BTN_H;
 }
 
 static size_t utf8_seq_len(unsigned char c)
@@ -4780,15 +5233,20 @@ static void bt_agent_method_call(GDBusConnection *connection,
         kind = PAIR_MODAL_DISPLAY_PASSKEY;
         display_only = 1;
     } else {
-        /* A display dialog is informational only; make room for a real
+        /* A display popup is informational only; make room for a real
          * RequestConfirmation/Passkey prompt if BlueZ sends one next. */
         if (a->bt_agent_display_only && u->pair_open) {
             a->bt_agent_display_only = 0;
+            a->bt_agent_display_path[0] = 0;
             pair_modal_clear(u);
         }
-        if (a->bt_agent_invocation || u->pair_open || u->connect_open) {
+        /* connect_open is the Wi-Fi password dialog, not a Bluetooth agent
+         * request. Pairing popups sit above it, so it must not block a BlueZ
+         * request raised while a device is connecting. */
+        if (a->bt_agent_invocation || u->pair_open) {
+            /* Blueman rejects a second agent request with Canceled. */
             g_dbus_method_invocation_return_dbus_error(
-                invocation, "org.bluez.Error.InProgress",
+                invocation, "org.bluez.Error.Canceled",
                 "Another pairing request is pending");
             return;
         }
@@ -4808,7 +5266,7 @@ static void bt_agent_method_call(GDBusConnection *connection,
             kind = PAIR_MODAL_AUTHORIZE;
         } else if (!g_strcmp0(method_name, "AuthorizeService")) {
             g_variant_get(params, "(o&s)", &path, &code);
-            kind = PAIR_MODAL_AUTHORIZE;
+            kind = PAIR_MODAL_SERVICE;
         } else {
             g_dbus_method_invocation_return_error(
                 invocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
@@ -4822,7 +5280,7 @@ static void bt_agent_method_call(GDBusConnection *connection,
         /* BlueZ expects these methods to return immediately. Never hold their
          * invocation: DisplayPasskey is repeated as keys are typed and can be
          * followed by a separate confirmation request. */
-        if (!u->connect_open && !a->bt_agent_invocation) {
+        if (!a->bt_agent_invocation) {
             if (!u->pair_open) {
                 pair_modal_open(a, kind, path, code);
             } else {
@@ -4834,6 +5292,8 @@ static void bt_agent_method_call(GDBusConnection *connection,
                          code ? code : "");
                 mark_dirty(a);
             }
+            snprintf(a->bt_agent_display_path,
+                     sizeof a->bt_agent_display_path, "%s", path ? path : "");
             a->bt_agent_display_only = 1;
         }
         g_dbus_method_invocation_return_value(invocation, NULL);
@@ -4842,8 +5302,7 @@ static void bt_agent_method_call(GDBusConnection *connection,
     }
 
     a->bt_agent_invocation = invocation;
-    snprintf(a->bt_agent_path, sizeof a->bt_agent_path, "%s",
-             path ? path : "");
+    snprintf(a->bt_agent_path, sizeof a->bt_agent_path, "%s", path ? path : "");
     pair_modal_open(a, kind, path, code);
     g_free(path);
 }
@@ -4857,9 +5316,74 @@ typedef struct {
     uint64_t gen;
 } BtAgentRegisterOp;
 
-/* Blueman only asks BlueZ to make the agent default after RegisterAgent has
- * succeeded. Doing both back-to-back can leave pairing with no default agent
- * on slower/restarted bluetoothd instances. */
+static void bt_agent_default_cb(GObject *source, GAsyncResult *result,
+                                gpointer data);
+
+/* A failed Agent1 registration means BlueZ will not call us for PIN/passkey
+ * requests, so an outgoing Pair/Connect can fail with AuthenticationFailed and
+ * no popup. Say so in the Bluetooth footer instead of only logging to stderr. */
+static void bt_agent_footer_error(struct App *a)
+{
+    Ui *u = &a->ui;
+    u->bt_msg_ok = 0;
+    snprintf(u->bt_msg, sizeof u->bt_msg,
+             "Pairing agent unavailable; Bluetooth prompts disabled.");
+    u->bt_msg_t = u->t;
+    mark_dirty(a);
+}
+
+/* Keep our agent as BlueZ's default. Blueman requests default status after
+ * registering; re-asserting it before Pair/Connect also covers another UI
+ * taking the role (and changing the adapter IO capability) between actions. */
+static void bt_agent_request_default(struct App *a)
+{
+    if (!a || !a->bt_bus || !a->bt_agent_id)
+        return;
+
+    BtAgentRegisterOp *op = g_new0(BtAgentRegisterOp, 1);
+    op->a = a;
+    op->gen = a->bt_agent_gen;
+    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
+                           BLUEZ_AGENT_MANAGER_IFACE, "RequestDefaultAgent",
+                           g_variant_new("(o)", BLUEZ_AGENT_PATH),
+                           NULL, G_DBUS_CALL_FLAGS_NONE, BT_SET_TIMEOUT_MS,
+                           a->bt_cancel, bt_agent_default_cb, op);
+}
+
+static void bt_agent_default_cb(GObject *source, GAsyncResult *result,
+                                gpointer data)
+{
+    BtAgentRegisterOp *op = data;
+    App *a = op->a;
+    uint64_t gen = op->gen;
+    GError *err = NULL;
+    GVariant *reply = source ? g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err) : NULL;
+
+    g_free(op);
+    if (reply)
+        g_variant_unref(reply);
+
+    if (gen != a->bt_agent_gen || !a->bt_agent_id) {
+        g_clear_error(&err);
+        return;
+    }
+    if (err) {
+        /* Not fatal: outgoing Pair/Connect still use our own registered
+         * agent, only unsolicited incoming requests need default status. */
+        fprintf(stderr, "jtnetworks: cannot make pairing agent default: %s\n",
+                err->message);
+        g_clear_error(&err);
+        return;
+    }
+    g_clear_error(&err);
+}
+
+/* BlueZ uses the agent registered by the D-Bus caller for actions started
+ * here (Pair/Connect), but unsolicited pairing attempts from remote devices
+ * go to the default agent. Register first, then request default status so
+ * those incoming requests raise the same compact popup. A failed default
+ * request only disables the incoming case; it must not break outgoing pairs. */
 static void bt_agent_register_cb(GObject *source, GAsyncResult *result,
                                  gpointer data)
 {
@@ -4882,15 +5406,13 @@ static void bt_agent_register_cb(GObject *source, GAsyncResult *result,
         fprintf(stderr, "jtnetworks: cannot register pairing agent: %s\n",
                 err->message);
         g_clear_error(&err);
+        a->bt_agent_ok = 0;
+        bt_agent_footer_error(a);
         return;
     }
     g_clear_error(&err);
-
-    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
-                           BLUEZ_AGENT_MANAGER_IFACE, "RequestDefaultAgent",
-                           g_variant_new("(o)", BLUEZ_AGENT_PATH),
-                           NULL, G_DBUS_CALL_FLAGS_NONE, BT_SET_TIMEOUT_MS,
-                           a->bt_cancel, bt_ignore_cb, NULL);
+    a->bt_agent_ok = 1;
+    bt_agent_request_default(a);
 }
 
 static void bt_agent_register(App *a)
@@ -4905,6 +5427,7 @@ static void bt_agent_register(App *a)
         fprintf(stderr, "jtnetworks: agent introspection: %s\n",
                 err ? err->message : "unknown error");
         g_clear_error(&err);
+        bt_agent_footer_error(a);
         return;
     }
 
@@ -4917,6 +5440,7 @@ static void bt_agent_register(App *a)
         g_clear_error(&err);
         g_dbus_node_info_unref(a->bt_agent_info);
         a->bt_agent_info = NULL;
+        bt_agent_footer_error(a);
         return;
     }
 
@@ -4934,6 +5458,7 @@ static void bt_agent_register(App *a)
 static void bt_agent_unregister(App *a)
 {
     a->bt_agent_gen++;
+    a->bt_agent_ok = 0;
     bt_agent_cancel(a);
     if (a->bt_agent_id && a->bt_bus) {
         g_dbus_connection_unregister_object(a->bt_bus, a->bt_agent_id);
@@ -5153,6 +5678,25 @@ static void request_frame(App *a)
     wl_callback_add_listener(a->frame_cb, &frame_listener, a);
 }
 
+/* The ambient overlay normally sits on top of the cached UI. While the
+ * adapter picker is open, clip it out of the menu rectangle so the menu stays
+ * opaque without freezing the hero icons and rings behind it. */
+static void paint_ambient_excluding_picker(cairo_t *cr, App *a)
+{
+    cairo_save(cr);
+    if (a->ui.bt_picker_open && a->ui.adapter_count > 0) {
+        double px, py, pw, ph;
+        bt_picker_rect(&a->ui, &px, &py, &pw, &ph);
+        cairo_rectangle(cr, 0.0, 0.0, WIN_W, WIN_H);
+        cairo_rectangle(cr, px - 2.0, py - 2.0, pw + 4.0, ph + 4.0);
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        cairo_clip(cr);
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+    }
+    paint_ambient(cr, &a->ui);
+    cairo_restore(cr);
+}
+
 static int app_draw(App *a, int use_cache)
 {
     if (!a->configured || !a->surface || !a->shm)
@@ -5212,7 +5756,7 @@ static int app_draw(App *a, int use_cache)
         cairo_rectangle(cr, 0.0, 0.0, WIN_W, WIN_H);
         cairo_clip(cr);
         if (!a->ui.connect_open && !a->ui.pair_open)
-            paint_ambient(cr, &a->ui);
+            paint_ambient_excluding_picker(cr, a);
         cairo_restore(cr);
     } else {
         a->base_valid = 0;
@@ -6114,6 +6658,46 @@ static int hit_bt_discoverable(App *a, double x, double y)
            y <= HERO_STAT_VALUE_Y + HERO_DISCOVERABLE_HIT_H;
 }
 
+/* Returns 1 for the hero ADAPTER stat, 2 for the bottom adapter card. */
+static int hit_bt_adapter(App *a, double x, double y)
+{
+    Ui *u = &a->ui;
+    if (u->tab != TAB_BLUETOOTH)
+        return 0;
+    if (x >= HERO_STAT_X - 4.0 &&
+        x <= HERO_STAT_X + HERO_ADAPTER_HIT_W &&
+        y >= HERO_ADAPTER_HIT_Y && y <= HERO_ADAPTER_HIT_Y + HERO_ADAPTER_HIT_H)
+        return 1;
+    if (bt_adapter_card_visible(u) &&
+        x >= CONTENT_X && x <= CONTENT_X + LIST_W &&
+        y >= BT_ADAPTER_CARD_Y &&
+        y <= BT_ADAPTER_CARD_Y + BT_ADAPTER_CARD_H)
+        return 2;
+    return 0;
+}
+
+static int hit_bt_picker_item(App *a, double x, double y)
+{
+    Ui *u = &a->ui;
+    if (!u->bt_picker_open || u->adapter_count <= 0)
+        return -1;
+    double px, py, pw, ph;
+    bt_picker_rect(u, &px, &py, &pw, &ph);
+    (void)ph;
+    if (x < px || x > px + pw || y < py || y > py + ph)
+        return -1;
+    double iy = y - (py + BT_PICKER_HEADER_H);
+    if (iy < 0.0)
+        return -1;
+    int idx = (int)(iy / BT_PICKER_ITEM_H);
+    if (idx < 0 || idx >= u->adapter_count)
+        return -1;
+    /* Ignore the few pixels of bottom padding under the last row. */
+    if (iy - idx * BT_PICKER_ITEM_H > 30.0)
+        return -1;
+    return idx;
+}
+
 static int hit_enable(App *a, double x, double y)
 {
     int off = (a->ui.tab == TAB_WIFI) ? !a->ui.wifi_on : !a->ui.bt_on;
@@ -6187,10 +6771,11 @@ static int hit_row_action(const Ui *u, int row, double x, double y)
             /* Discovered rows offer a direct CONNECT as well as PAIR. */
             if (row >= u->bt_count + u->bt_found_count)
                 return WIFI_ACTION_NONE;
-            bt_row_action_rect(BT_ACTION_CONNECT, right, ay, &ax, &aw);
+            bt_row_action_rect(u, row, BT_ACTION_CONNECT, right, ay,
+                               &ax, &aw);
             if (x >= ax && x <= ax + aw)
                 return BT_ACTION_CONNECT;
-            bt_row_action_rect(BT_ACTION_PAIR, right, ay, &ax, &aw);
+            bt_row_action_rect(u, row, BT_ACTION_PAIR, right, ay, &ax, &aw);
             if (x >= ax && x <= ax + aw)
                 return BT_ACTION_PAIR;
             return WIFI_ACTION_NONE;
@@ -6199,10 +6784,16 @@ static int hit_row_action(const Ui *u, int row, double x, double y)
         const BtDev *d = &u->bt[row];
         int main_kind = d->connected ? BT_ACTION_DISCONNECT :
                                        BT_ACTION_CONNECT;
-        bt_row_action_rect(main_kind, right, ay, &ax, &aw);
+        bt_row_action_rect(u, row, main_kind, right, ay, &ax, &aw);
         if (x >= ax && x <= ax + aw)
             return main_kind;
-        bt_row_action_rect(BT_ACTION_FORGET, right, ay, &ax, &aw);
+        if (bt_row_trust_visible(u, row)) {
+            bt_row_action_rect(u, row, BT_ACTION_TRUST, right, ay,
+                               &ax, &aw);
+            if (x >= ax && x <= ax + aw)
+                return BT_ACTION_TRUST;
+        }
+        bt_row_action_rect(u, row, BT_ACTION_FORGET, right, ay, &ax, &aw);
         if (x >= ax && x <= ax + aw)
             return BT_ACTION_FORGET;
     }
@@ -6254,6 +6845,30 @@ static int update_hover(App *a)
         }                                          \
     } while (0)
 
+    /* The pairing popup is the top layer: it can be raised while a Wi-Fi
+     * connect dialog is open, so it owns hover/keyboard input first. */
+    if (a->ui.pair_open) {
+        SET_HOVER(hover_nav, -1);
+        SET_HOVER(hover_toggle, 0);
+        SET_HOVER(hover_scan, 0);
+        SET_HOVER(hover_pair, 0);
+        SET_HOVER(hover_enable, 0);
+        SET_HOVER(hover_bt_discoverable, 0);
+        SET_HOVER(hover_bt_adapter, 0);
+        SET_HOVER(hover_bt_adapter_card, 0);
+        SET_HOVER(bt_picker_item, -1);
+        SET_HOVER(hover_row, -1);
+        SET_HOVER(hover_row_action, WIFI_ACTION_NONE);
+        SET_HOVER(hover_row_action_idx, -1);
+        SET_HOVER(hover_connect_field, 0);
+        SET_HOVER(hover_connect_cancel, 0);
+        SET_HOVER(hover_connect_submit, 0);
+        SET_HOVER(hover_pair_field, hit_pair_field(a, x, y));
+        SET_HOVER(hover_pair_cancel, hit_pair_cancel(a, x, y));
+        SET_HOVER(hover_pair_confirm, hit_pair_confirm(a, x, y));
+        return changed;
+    }
+
     if (a->ui.connect_open) {
         SET_HOVER(hover_nav, -1);
         SET_HOVER(hover_toggle, 0);
@@ -6261,6 +6876,9 @@ static int update_hover(App *a)
         SET_HOVER(hover_pair, 0);
         SET_HOVER(hover_enable, 0);
         SET_HOVER(hover_bt_discoverable, 0);
+        SET_HOVER(hover_bt_adapter, 0);
+        SET_HOVER(hover_bt_adapter_card, 0);
+        SET_HOVER(bt_picker_item, -1);
         SET_HOVER(hover_row, -1);
         SET_HOVER(hover_row_action, WIFI_ACTION_NONE);
         SET_HOVER(hover_row_action_idx, -1);
@@ -6270,19 +6888,26 @@ static int update_hover(App *a)
         return changed;
     }
 
-    if (a->ui.pair_open) {
+    if (a->ui.bt_picker_open) {
+        int adapter_hit = hit_bt_adapter(a, x, y);
         SET_HOVER(hover_nav, -1);
         SET_HOVER(hover_toggle, 0);
         SET_HOVER(hover_scan, 0);
         SET_HOVER(hover_pair, 0);
         SET_HOVER(hover_enable, 0);
         SET_HOVER(hover_bt_discoverable, 0);
+        SET_HOVER(hover_bt_adapter, adapter_hit == 1);
+        SET_HOVER(hover_bt_adapter_card, adapter_hit == 2);
+        SET_HOVER(bt_picker_item, hit_bt_picker_item(a, x, y));
         SET_HOVER(hover_row, -1);
         SET_HOVER(hover_row_action, WIFI_ACTION_NONE);
         SET_HOVER(hover_row_action_idx, -1);
-        SET_HOVER(hover_pair_field, hit_pair_field(a, x, y));
-        SET_HOVER(hover_pair_cancel, hit_pair_cancel(a, x, y));
-        SET_HOVER(hover_pair_confirm, hit_pair_confirm(a, x, y));
+        SET_HOVER(hover_connect_field, 0);
+        SET_HOVER(hover_connect_cancel, 0);
+        SET_HOVER(hover_connect_submit, 0);
+        SET_HOVER(hover_pair_field, 0);
+        SET_HOVER(hover_pair_cancel, 0);
+        SET_HOVER(hover_pair_confirm, 0);
         return changed;
     }
 
@@ -6292,6 +6917,10 @@ static int update_hover(App *a)
     SET_HOVER(hover_pair, hit_pair(a, x, y));
     SET_HOVER(hover_enable, hit_enable(a, x, y));
     SET_HOVER(hover_bt_discoverable, hit_bt_discoverable(a, x, y));
+    int adapter_hit = hit_bt_adapter(a, x, y);
+    SET_HOVER(hover_bt_adapter, adapter_hit == 1);
+    SET_HOVER(hover_bt_adapter_card, adapter_hit == 2);
+    SET_HOVER(bt_picker_item, -1);
     int row = hit_row(a, x, y);
     int row_action = hit_row_action(&a->ui, row, x, y);
     SET_HOVER(hover_row, row);
@@ -6332,7 +6961,8 @@ static void update_cursor(App *a)
             shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
     } else if (a->ui.hover_toggle ||
         a->ui.hover_scan || a->ui.hover_pair || a->ui.hover_enable ||
-        a->ui.hover_bt_discoverable ||
+        a->ui.hover_bt_discoverable || a->ui.hover_bt_adapter ||
+        a->ui.hover_bt_adapter_card || a->ui.bt_picker_item >= 0 ||
         a->ui.hover_row >= 0 || a->ui.hover_nav >= 0) {
         shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
     } else if (a->pointer_x >= 0.0 && a->pointer_y >= 0.0 &&
@@ -6377,6 +7007,7 @@ static void connect_modal_open(App *a, int idx)
     if (!n->ssid[0] || n->connected)
         return;
 
+    bt_picker_close(a);
     u->connect_open = 1;
     u->connect_idx = idx;
     u->connect_secure = wifi_is_secure(n);
@@ -6399,6 +7030,7 @@ static void switch_tab(App *a, int tab)
 {
     if (a->ui.tab == tab)
         return;
+    bt_picker_close(a);
     a->ui.tab = tab;
     a->ui.hover_row = -1;
     a->ui.list_scroll = 0.0;
@@ -6449,6 +7081,9 @@ static void pointer_leave(void *data, struct wl_pointer *pointer,
     a->ui.hover_pair = 0;
     a->ui.hover_enable = 0;
     a->ui.hover_bt_discoverable = 0;
+    a->ui.hover_bt_adapter = 0;
+    a->ui.hover_bt_adapter_card = 0;
+    a->ui.bt_picker_item = -1;
     a->ui.hover_row = -1;
     a->ui.hover_row_action = 0;
     a->ui.hover_row_action_idx = -1;
@@ -6500,9 +7135,11 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
                 bt_agent_cancel(a);
             } else if (hit_pair_confirm(a, x, y)) {
                 bt_agent_submit(a);
-            } else if (!hit_pair_card(x, y)) {
-                bt_agent_cancel(a);
             }
+            /* Do not treat a click outside the small popup as Cancel. While
+             * pairing a keyboard it is easy to click the row behind it, and
+             * that used to send Agent1.Canceled / AuthenticationCanceled.
+             * Use CANCEL or Esc to deliberately reject the request. */
         }
         return;
     }
@@ -6528,13 +7165,29 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
         return;
     }
 
+    if (a->ui.bt_picker_open) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            update_hover(a);
+            update_cursor(a);
+            int item = hit_bt_picker_item(a, x, y);
+            if (item >= 0)
+                select_bt_adapter(a, item);
+            else
+                bt_picker_close(a);
+        }
+        return;
+    }
+
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         update_hover(a);
         update_cursor(a);
         int nav = hit_nav(x, y);
+        int adapter_hit = hit_bt_adapter(a, x, y);
         int row = hit_row(a, x, y);
         int row_action = hit_row_action(&a->ui, row, x, y);
-        if (hit_toggle(x, y)) {
+        if (adapter_hit) {
+            bt_picker_show(a, adapter_hit == 2);
+        } else if (hit_toggle(x, y)) {
             a->ui.press_toggle = 1;
         } else if (nav >= 0) {
             switch_tab(a, nav);
@@ -6589,7 +7242,7 @@ static void pointer_axis(void *data, struct wl_pointer *pointer,
     (void)pointer; (void)time;
     App *a = data;
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL ||
-        a->ui.connect_open || a->ui.pair_open)
+        a->ui.connect_open || a->ui.pair_open || a->ui.bt_picker_open)
         return;
 
     double v = wl_fixed_to_double(value);
@@ -6782,6 +7435,10 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
     }
     if (a->ui.connect_open) {
         connect_modal_key(a, key);
+        return;
+    }
+    if (a->ui.bt_picker_open) {
+        bt_picker_key(a, key);
         return;
     }
 
@@ -7527,8 +8184,27 @@ static void seed_demo(Ui *u)
     if (u->wifi_on && u->wifi_connected && !u->ip[0])
         snprintf(u->ip, sizeof u->ip, "192.168.1.42");
 
+    if (u->bt_on && u->adapter_count == 0) {
+        BtAdapter *hci0 = &u->adapters[0];
+        BtAdapter *hci1 = &u->adapters[1];
+        snprintf(hci0->path, sizeof hci0->path, "/org/bluez/hci0");
+        snprintf(hci0->id, sizeof hci0->id, "hci0");
+        snprintf(hci0->name, sizeof hci0->name, "BlueZ 5.87");
+        hci0->powered = 1;
+        snprintf(hci1->path, sizeof hci1->path, "/org/bluez/hci1");
+        snprintf(hci1->id, sizeof hci1->id, "hci1");
+        snprintf(hci1->name, sizeof hci1->name, "USB Adapter");
+        hci1->powered = 1;
+        u->adapter_count = 2;
+        u->adapter_sel = 0;
+        snprintf(u->adapter_sel_path, sizeof u->adapter_sel_path, "%s",
+                 hci0->path);
+    }
     if (u->bt_on && u->bt_count == 0) {
         memcpy(u->bt, demo_bt, sizeof demo_bt);
+        for (int i = 0; i < 3; i++)
+            snprintf(u->bt[i].adapter_path, sizeof u->bt[i].adapter_path,
+                     "%s", u->adapter_sel_path);
         u->bt_count = 3;
         u->bt_paired_total = 3;
     }
@@ -7538,6 +8214,9 @@ static void seed_demo(Ui *u)
         snprintf(u->bt_name, sizeof u->bt_name, "BlueZ 5.87");
         if (!u->bt_adapter_id[0])
             snprintf(u->bt_adapter_id, sizeof u->bt_adapter_id, "hci0");
+        if (!u->bt_adapter_path[0])
+            snprintf(u->bt_adapter_path, sizeof u->bt_adapter_path,
+                     "/org/bluez/hci0");
     }
 }
 

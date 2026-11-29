@@ -24,8 +24,12 @@ It is a Wayland client only. There is no GTK, Qt, X11, or web view.
   actions. Clicking a saved row activates the stored profile without
   asking for the password again.
 - Live Bluetooth adapter and paired-device list from BlueZ, with
-  **CONNECT**, **DISCONNECT**, and **FORGET** actions. **PAIR** on a new
-  device also trusts and connects it.
+  **CONNECT**, **DISCONNECT**, **TRUST**, and **FORGET** actions. **PAIR** on
+  a new device uses the same one-shot BlueZ calls as Blueman: `Pair`,
+  `Properties.Set("Trusted", true)`, then `Connect`.
+- Blueman-style adapter picker: click the hero **ADAPTER** value or the
+  bottom adapter card to switch between BlueZ adapters. Paired and nearby
+  rows only show devices belonging to the selected adapter.
 - Asynchronous Wi-Fi scanning through libnm: the window stays responsive
   while NetworkManager scans.
 - Real radio toggles through libnm (Wi-Fi) and BlueZ's D-Bus API via
@@ -117,10 +121,12 @@ icon gives taskbars and launchers a theme lookup fallback.
 | --- | --- |
 | Click a Wi-Fi row | Open the connect dialog, or activate a saved profile |
 | Click a Bluetooth row | Connect a paired device |
-| Row `DISCONNECT` / `FORGET` | Disconnect or remove the saved network/device |
+| Click the `ADAPTER` value or adapter card | Open the Bluetooth adapter picker |
+| Row `DISCONNECT` / `TRUST` / `FORGET` | Disconnect, trust, or remove the saved network/device |
 | Type / `Backspace` | Edit the password while the dialog is open |
-| `Enter` | Connect (dialog), otherwise toggle the active radio |
-| `Esc` | Cancel the dialog (dialog), otherwise quit |
+| `Up` / `Down` in the adapter picker | Highlight another adapter |
+| `Enter` | Confirm a pairing popup / connect dialog, select an adapter in the picker, otherwise toggle the active radio |
+| `Esc` | Close the adapter picker or cancel a pairing popup / dialog, otherwise quit |
 | `Tab`, `Left`, `Right`, `h`, `l` | Switch tab |
 | `1` / `2` | Jump to Wi-Fi / Bluetooth |
 | `Space` | Toggle the active radio |
@@ -133,6 +139,12 @@ active radio, the section action (`SCAN` / `PAIR NEW`), a row to connect,
 the row buttons to disconnect or forget, or the `TURN ON` button in an
 off state.
 
+A pairing popup is answered with its button or `Enter`; `Esc` or **CANCEL**
+rejects it. Clicking outside the small popup does not cancel pairing, and
+finishing a Bluetooth operation does not dismiss a still-pending confirmation
+or PIN request. Display-only code popups close automatically when BlueZ
+reports the device paired or disconnected, as Blueman does.
+
 For a secured network, the dialog starts with an empty password field.
 Enter the password and press `Enter` or click `CONNECT`. Networks that
 NetworkManager remembers remain listed as saved after a restart, even if
@@ -140,21 +152,35 @@ they are currently out of range. Clicking one activates its stored profile
 without asking for the password again; **FORGET** deletes that profile.
 
 Paired Bluetooth devices can be connected or disconnected from the row.
-**PAIR** on a discovered device pairs it, writes `Trusted=true` through
-D-Bus, and then connects it. **FORGET** removes the pairing via
-`org.freedesktop.DBus.ObjectManager.RemoveDevice`.
+Connected devices also show **TRUST**, which writes `Trusted=true` through
+BlueZ; the row then shows `( trusted )`. **PAIR** on a discovered device calls
+`Device1.Pair`, writes `Trusted=true` through D-Bus, and then calls
+`Device1.Connect`. **FORGET** removes the pairing via
+`Adapter1.RemoveDevice` on the device's own adapter.
+
+Click the hero **ADAPTER** value or the bottom adapter card to open a picker
+listing every BlueZ adapter, with its power/discovery state. Click an adapter
+or use `Up`/`Down` and `Enter` to select it; `Esc` or a click outside the
+picker closes it. Switching adapters stops discovery on the old adapter and
+refreshes the visible rows, so paired and nearby devices always belong to the
+selected adapter.
 
 The `PAIR NEW` action starts real device discovery through BlueZ's
 `org.bluez.Adapter1.StartDiscovery` method. Discovered unpaired devices
 appear as **Nearby** rows with a **PAIR** button; each row calls
-`org.bluez.Device1.Pair`. BlueZ drives the pairing conversation through an
-in-process `org.bluez.Agent1` implementation registered at
-`/org/jtnetworks/BlueZAgent` — PIN entry, passkey entry, numeric
-confirmation, and authorization prompts are shown as modal dialogs in the
-panel. While scanning, the button reads **SCANNING**; scanning continues
-until that button is clicked again or the app exits. All Bluetooth
-operations use BlueZ D-Bus interfaces via GIO/GDBus; no CLI helper processes
-are spawned.
+`org.bluez.Device1.Pair` on the object BlueZ published. BlueZ drives the
+pairing conversation through an in-process `org.bluez.Agent1` implementation
+registered at `/org/jtnetworks/BlueZAgent` — PIN entry, passkey entry, numeric
+confirmation, and authorization prompts appear in a compact pairing popup.
+The popup is raised even while a device is connecting or a Wi-Fi dialog is
+open, so a request to pair is always visible and answerable. The agent is also
+made the system default after registration, so pairing attempts initiated by
+a remote device raise the same popup while this panel is running. Outgoing
+Pair/Connect actions use this connection's own agent either way.
+While scanning, the button reads **SCANNING**; scanning continues until that
+button is clicked again or the app exits, and device actions do not stop it.
+All Bluetooth operations use BlueZ D-Bus interfaces via GIO/GDBus; no CLI
+helper processes are spawned.
 
 ## Screenshot mode
 
@@ -203,41 +229,61 @@ make preview-bt
   Tab/radio transitions and changes to the static UI rebuild the cache.
 - Bluetooth state and devices come from BlueZ's
   `org.freedesktop.DBus.ObjectManager.GetManagedObjects` on the system
-  bus, read through GDBus. Rows include paired, bonded, and connected
-  devices; devices that are only advertising appear as **Nearby** while
-  discovery is active. Nearby rows offer **CONNECT** and **PAIR**, so a
+  bus, read through GDBus. Every `Adapter1` object is enumerated for the
+  picker; the selected adapter is remembered by object path across refreshes
+  and mirrored into the fields used by the header and radio/scan actions.
+  Devices are filtered to that adapter using `Device1.Adapter` (with the
+  object path prefix as a fallback), and each row records its parent adapter
+  so **FORGET** calls `Adapter1.RemoveDevice` on the right object. Rows
+  include paired, bonded, and connected devices; devices that are only
+  advertising appear as **Nearby** while discovery is active. Nearby rows
+  offer **CONNECT** and **PAIR**, so a
   device that allows unpaired GATT connections can be used without bonding
   first. Paired rows show `( trusted )` beside the device details when BlueZ
   reports `Trusted=true`. BlueZ sometimes reports one physical device through
   more than one object path; entries are collapsed by MAC address, preferring
-  the paired/bonded/connected row. Actions on paired rows call
-  `Device1.Connect`, `Device1.Disconnect`, or `Adapter1.RemoveDevice`
-  asynchronously. Nearby rows capture BlueZ's `Address` and `AddressType`
-  while advertising. Because low-power devices often use temporary random
-  addresses that disappear when scanning stops, CONNECT stops discovery and
-  calls `Adapter1.ConnectDevice` with the saved address/type. PAIR calls
-  `Device1.Pair` directly on the advertised object, as Blueman and
-  `bluetoothctl` do; only if BlueZ reports that object as gone or unsupported
-  does it fall back to `ConnectDevice` and pair the returned path. After a
-  successful PAIR on a new device, the panel writes `Trusted=true` and then
-  calls `Device1.Connect`, so one click pairs, trusts, and connects it. The
-  Nearby row is held briefly during a handoff so it does not vanish
-  mid-action. The `org.bluez.Agent1` implementation registers with
-  `KeyboardDisplay`, requests default-agent status only after `RegisterAgent`
-  succeeds, and treats `DisplayPinCode`/`DisplayPasskey` as immediate
-  notifications as BlueZ requires. No helper processes are spawned. The panel
-  does not manage BlueZ's connection
-  lifecycle beyond that explicit PAIR sequence: it sends the user's request,
-  then follows BlueZ's property/object signals for the resulting state. There
-  is no custom busy retry or services polling. Connect uses a
+  the paired/bonded/connected row. Device actions call `Device1.Connect`,
+  `Device1.Disconnect`, `Device1.Pair`, `Properties.Set("Trusted", true)` for
+  the connected-row **TRUST** button, or `Adapter1.RemoveDevice` asynchronously
+  on the object BlueZ already published, as Blueman does. The
+  panel does not stop discovery and does not call the experimental
+  `Adapter1.ConnectDevice` before a device action. A new-device **PAIR** folds
+  Blueman's separate Pair/Trust/Connect steps into one chain:
+  `Device1.Pair`, `Properties.Set("Trusted", true)`, then `Device1.Connect`.
+  The Nearby row is held briefly because BlueZ may replace the advertising
+  object with the connected one; the row is dropped as soon as a real row for
+  the same MAC appears. The `org.bluez.Agent1` implementation registers with
+  `KeyboardDisplay`, so BlueZ selects this connection's agent for `Pair`/
+  `Connect` started here. After registration it also requests default-agent
+  status, like Blueman, so incoming requests from remote devices are routed
+  here too; the role is re-asserted immediately before each Pair/Connect in
+  case another UI took it and changed the adapter IO capability. If Agent1
+  registration fails, the footer warns that prompts are disabled. A failed
+  default-agent request is logged but does not break outgoing pairs.
+  `DisplayPinCode`/`DisplayPasskey` reply immediately as
+  Blueman does and their popups close when the device becomes paired or
+  disconnects, but no `Canceled` reply is sent for these notifications. Their
+  wording tells the user to type the shown code on the keyboard itself and
+  press Enter there; clicking **DONE** only dismisses the panel's popup.
+  Canceled D-Bus errors are not shown as connection failures, matching
+  Blueman's connection error handling. No helper processes are
+  spawned. The panel does not manage BlueZ's connection lifecycle beyond that
+  explicit PAIR sequence: it sends the user's request, then follows BlueZ's
+  property/object signals for the resulting state. There is no custom busy
+  retry, ConnectDevice handoff, or services polling. Connect uses a
   60-second timeout and pairing a 120-second timeout. Relevant BlueZ
   property/object signals are coalesced into one refresh, so a burst of LE
   advertisement data does not repeatedly block the Wayland loop.
 - `PAIR NEW` calls `Adapter1.StartDiscovery` / `StopDiscovery` and shows
   discovered unpaired devices as **Nearby** rows. An in-process
   `org.bluez.Agent1` answers BlueZ's PIN, passkey, confirmation, and
-  authorization requests through a modal dialog in the panel. Screenshot
-  mode never mutates Bluetooth state.
+  authorization requests through the compact pairing popup, including
+  requests raised while `Device1.Connect` is in flight and requests initiated
+  by remote devices. `AuthorizeService` offers **ALWAYS**, which sets
+  `Trusted=true` before answering like Blueman's "Always accept". **CANCEL**
+  or `Esc` replies `Rejected` for PIN/passkey/service prompts and `Canceled`
+  for confirmation/authorization prompts; a second simultaneous request is
+  also `Canceled`. Screenshot mode never mutates Bluetooth state.
 - The Wi-Fi radio toggle uses the NetworkManager D-Bus property through
   libnm; the Bluetooth toggle sets `Adapter1.Powered` over D-Bus.
 - After an action or toggle the panel re-reads the real state shortly
