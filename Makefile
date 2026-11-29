@@ -84,13 +84,7 @@ uninstall:
 		gtk-update-icon-cache -f -t $(DESTDIR)$(ICONDIR) >/dev/null 2>&1 || true; \
 	fi
 
-preview: jtnetworks
-	./jtnetworks --screenshot preview.png wifi
-
-preview-bt: jtnetworks
-	./jtnetworks --screenshot preview-bt.png bluetooth
-
 clean:
-	rm -f jtnetworks jtnetworksctl preview.png preview-bt.png $(GEN)
+	rm -f jtnetworks jtnetworksctl $(GEN)
 
-.PHONY: all install uninstall preview preview-bt clean
+.PHONY: all install uninstall clean

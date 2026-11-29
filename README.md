@@ -7,10 +7,6 @@ low-contrast layout.
 
 It is a Wayland client only. There is no GTK, Qt, X11, or web view.
 
-![Wi-Fi tab](preview.png)
-
-![Bluetooth tab](preview-bt.png)
-
 ## Features
 
 - Two sidebar tabs: **Wi-Fi** and **Bluetooth**.
@@ -37,7 +33,6 @@ It is a Wayland client only. There is no GTK, Qt, X11, or web view.
 - Keyboard controls and a draggable header.
 - Pointer-shape feedback on interactive controls via
   `wp_cursor_shape_manager_v1`.
-- Screenshot mode for previews and visual regression checks.
 
 ## Requirements
 
@@ -182,27 +177,6 @@ button is clicked again or the app exits, and device actions do not stop it.
 All Bluetooth operations use BlueZ D-Bus interfaces via GIO/GDBus; no CLI
 helper processes are spawned.
 
-## Screenshot mode
-
-Screenshot mode renders one frame to a PNG without opening a window. It
-still reads the real system state when that state is available, and fills
-in demo rows for a complete preview when the real list is sparse.
-
-```sh
-./jtnetworks --screenshot preview.png
-./jtnetworks --screenshot preview.png wifi
-./jtnetworks --screenshot preview-bt.png bluetooth
-./jtnetworks --screenshot preview-off.png wifi off
-./jtnetworks --screenshot preview-bt-off.png bluetooth off
-```
-
-The Makefile has shortcuts for the two main previews:
-
-```sh
-make preview
-make preview-bt
-```
-
 ## How the backend works
 
 - Wi-Fi state comes from libnm. The list merges NetworkManager's Wi-Fi
@@ -283,7 +257,7 @@ make preview-bt
   `Trusted=true` before answering like Blueman's "Always accept". **CANCEL**
   or `Esc` replies `Rejected` for PIN/passkey/service prompts and `Canceled`
   for confirmation/authorization prompts; a second simultaneous request is
-  also `Canceled`. Screenshot mode never mutates Bluetooth state.
+  also `Canceled`.
 - The Wi-Fi radio toggle uses the NetworkManager D-Bus property through
   libnm; the Bluetooth toggle sets `Adapter1.Powered` over D-Bus.
 - After an action or toggle the panel re-reads the real state shortly

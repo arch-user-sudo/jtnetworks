@@ -71,6 +71,7 @@
  * bus, the same way Wi-Fi goes through libnm's D-Bus calls. */
 #define BLUEZ_SERVICE              "org.bluez"
 #define BLUEZ_ROOT_PATH            "/"
+#define BLUEZ_AGENT_MANAGER_PATH   "/org/bluez"
 #define BLUEZ_ADAPTER_IFACE        "org.bluez.Adapter1"
 #define BLUEZ_DEVICE_IFACE         "org.bluez.Device1"
 #define BLUEZ_AGENT_IFACE          "org.bluez.Agent1"
@@ -764,14 +765,15 @@ typedef struct {
     int bt_discovering;
     int bt_discovery_pending; /* our StartDiscovery call is still in flight */
     int bt_discovery_stopping; /* our StopDiscovery call is still in flight */
+    int bt_power_pending;     /* our Powered write is still in flight */
+    int bt_discoverable_pending; /* our Discoverable write is still in flight */
     int bt_action_kind;
     int bt_action_row;
     char bt_msg[160];
     double bt_msg_t;
     int bt_msg_ok;
 
-    /* Set by the interactive client; screenshot mode leaves it off so it
-     * never changes the live Bluetooth state. */
+    /* Set by the interactive client so it can change live Bluetooth state. */
     int allow_mutation;
 
     int hover_nav;       /* -1 none, 0 Wi-Fi, 1 Bluetooth */
@@ -829,12 +831,14 @@ typedef struct {
 /* Forward declarations shared by the drawing code, the input handlers, and
  * the BlueZ pairing agent (all defined later in this file). */
 struct App;
+typedef struct BtAgentTrustOp BtAgentTrustOp;
 static void mark_dirty(struct App *a);
 static int update_hover(struct App *a);
 static void update_cursor(struct App *a);
 static void paint_pair_modal(cairo_t *cr, Ui *u);
 static void paint_pair_caret(cairo_t *cr, Ui *u);
 static void bt_agent_cancel(struct App *a);
+static void bt_agent_trust_abandon(struct App *a);
 static void bt_agent_close_display(struct App *a);
 static void bt_agent_maybe_close_display(struct App *a, const char *signal,
                                          const char *path, GVariant *params);
@@ -3240,6 +3244,7 @@ struct App {
     GDBusNodeInfo *bt_agent_info;
     GDBusMethodInvocation *bt_agent_invocation; /* held while dialog is open */
     char bt_agent_path[128];    /* device path for the held request */
+    BtAgentTrustOp *bt_agent_trust_op; /* deferred AuthorizeService reply */
     int bt_agent_display_only;  /* DisplayPinCode/Passkey: no agent reply held */
     char bt_agent_display_path[128]; /* Blueman-style notification tracking */
     uint64_t bt_agent_gen;      /* ignores stale registration callbacks */
@@ -3433,6 +3438,7 @@ struct BtOp {
     App *a;
     int kind;               /* BT_ACTION_* or BT_OP_POWER */
     char name[96];
+    char mac[32];           /* stable identity across BlueZ object replacement */
     char path[128];
     char adapter_path[128]; /* parent adapter, for Adapter1.RemoveDevice */
     int from_found;
@@ -3879,8 +3885,13 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
     g_variant_unref(result);
 
     if (sel >= 0) {
-        u->bt_on = u->adapters[sel].powered ? 1 : 0;
-        u->bt_discoverable = u->adapters[sel].discoverable ? 1 : 0;
+        /* Keep the optimistic state while our own one-shot write is in flight;
+         * GetManagedObjects can otherwise read the old value and flip the stat
+         * back before the Set reply arrives. */
+        if (!u->bt_power_pending)
+            u->bt_on = u->adapters[sel].powered ? 1 : 0;
+        if (!u->bt_discoverable_pending)
+            u->bt_discoverable = u->adapters[sel].discoverable ? 1 : 0;
         /* BlueZ stops discovery on its own timeout (or another client can
          * stop it). Trust the property; ignore it while our own Start/Stop
          *Discovery call is in flight. */
@@ -3896,6 +3907,8 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
         u->bt_on = 0;
         u->bt_discoverable = 0;
         u->bt_discovering = 0;
+        u->bt_power_pending = 0;
+        u->bt_discoverable_pending = 0;
         u->bt_adapter_id[0] = 0;
         u->bt_name[0] = 0;
         u->bt_adapter_path[0] = 0;
@@ -4050,9 +4063,13 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
             a->ui.bt_count = 0;
             a->ui.bt_paired_total = 0;
             a->ui.bt_found_count = 0;
+            a->ui.bt_found_hold = 0;
+            a->ui.bt_found_hold_until = 0.0;
             a->ui.bt_discovering = 0;
             a->ui.bt_discovery_pending = 0;
             a->ui.bt_discovery_stopping = 0;
+            a->ui.bt_power_pending = 0;
+            a->ui.bt_discoverable_pending = 0;
             a->discovery_gen++;
             a->discoverable_gen++;
             a->bt_poll_at = 0.0;
@@ -4067,7 +4084,10 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
             a->ui.bt_picker_from_card = 0;
             a->ui.bt_picker_item = -1;
             a->ui.bt_picker_key_item = -1;
-            bt_agent_cancel(a);
+            /* BlueZ no longer owns the agent path. Drop our local object and
+             * readiness flag too, so a failed action reports "agent
+             * unavailable" instead of asking for a code nobody can receive. */
+            bt_agent_unregister(a);
             update_hover(a);
             update_cursor(a);
             mark_dirty(a);
@@ -4098,6 +4118,8 @@ static void bt_op_detach(App *a)
         a->ui.bt_found_hold = 0;
         a->ui.bt_found_hold_until = mono_sec() + 2.0;
     }
+    if (op->kind == BT_OP_POWER)
+        a->ui.bt_power_pending = 0;
     op->a = NULL;           /* the async callback frees the orphaned op */
     a->bt_op = NULL;
     if (a->bt_pending > 0)
@@ -4199,6 +4221,9 @@ static void bt_power_cb(GObject *source, GAsyncResult *result, gpointer data)
     g_clear_error(&err);
     if (reply)
         g_variant_unref(reply);
+    op->a->ui.bt_power_pending = 0;
+    if (!msg[0])
+        op->a->ui.bt_on = op->on;
     bt_finish_op(op, !msg[0], msg[0] ? msg : NULL);
 }
 
@@ -4209,10 +4234,35 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data);
  * These are the same one-shot Device1/Properties calls Blueman uses; the panel
  * folds its separate Pair/Trust/Connect steps into one button. Keeping the same
  * BtOp lets a cancel abort the whole chain. */
+static void bt_op_refresh_path(App *a, BtOp *op)
+{
+    Ui *u = &a->ui;
+    BtDev *d = NULL;
+    int i = bt_dev_index(u->bt, u->bt_count, op->mac);
+    if (i >= 0)
+        d = &u->bt[i];
+    if (!d && op->from_found) {
+        i = bt_dev_index(u->bt_found, u->bt_found_count, op->mac);
+        if (i >= 0)
+            d = &u->bt_found[i];
+    }
+    if (!d)
+        return;
+    if (d->path[0])
+        snprintf(op->path, sizeof op->path, "%s", d->path);
+    if (d->adapter_path[0])
+        snprintf(op->adapter_path, sizeof op->adapter_path, "%s",
+                 d->adapter_path);
+}
+
 static int bt_pair_next_phase(App *a, BtOp *op)
 {
     if (!bt_op_live(op))
         return 0;
+    /* BlueZ may replace an advertising object with a bonded one between the
+     * three Pair/Trust/Connect calls. Resolve by MAC before each step so a
+     * later phase never targets a stale object path. */
+    bt_op_refresh_path(a, op);
 
     if (op->pair_phase == BT_PAIR_PHASE_PAIR) {
         op->pair_phase = BT_PAIR_PHASE_TRUST;
@@ -4310,6 +4360,7 @@ static void set_bt_radio(App *a, int on)
     op->on = on;
     a->bt_op = op;
     a->bt_pending++;
+    u->bt_power_pending = 1;
     u->bt_on = on;          /* optimistic, like the Wi-Fi toggle */
     bt_set_property(a->bt_bus, a->bt_cancel, u->bt_adapter_path,
                     BLUEZ_ADAPTER_IFACE, "Powered",
@@ -4349,13 +4400,14 @@ static void bt_discoverable_cb(GObject *source, GAsyncResult *result,
         g_free(op);
         return;
     }
+    Ui *u = &a->ui;
+    u->bt_discoverable_pending = 0;
     if (err && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
         g_clear_error(&err);
         g_free(op);
         return;
     }
 
-    Ui *u = &a->ui;
     char msg[256] = { 0 };
     if (err) {
         snprintf(msg, sizeof msg, "%s", err->message);
@@ -4368,6 +4420,7 @@ static void bt_discoverable_cb(GObject *source, GAsyncResult *result,
         snprintf(u->bt_msg, sizeof u->bt_msg, "Failed: %.145s", msg);
         u->bt_msg_t = u->t;
     } else {
+        u->bt_discoverable = op->on;
         u->bt_msg_ok = 1;
         snprintf(u->bt_msg, sizeof u->bt_msg, "%s",
                  op->on ? "Discoverable on" : "Discoverable off");
@@ -4399,6 +4452,7 @@ static void set_bt_discoverable(App *a, int on)
     op->base.gen = ++a->discoverable_gen;
     op->on = on;
     bt_async_track(a, &op->base);
+    u->bt_discoverable_pending = 1;
     u->bt_discoverable = on;          /* optimistic, like the radio toggle */
 
     /* Keep it discoverable until clicked again instead of expiring with
@@ -4471,8 +4525,10 @@ static void bt_discovery_cb(GObject *source, GAsyncResult *result, gpointer data
             u->bt_found_count = 0;
             a->bt_poll_at = 0.0;
         } else {
-            /* StopDiscovery failed, so BlueZ may still be scanning. */
-            u->bt_discovering = 1;
+            /* StopDiscovery can fail with NotActive when BlueZ already stopped
+             * on its own. Let the Discovering property decide instead of
+             * forcing a false "Scanning" state until the next poll. */
+            a->bt_refresh_at = mono_sec();
             a->bt_poll_at = mono_sec() + 2.0;
         }
         mark_dirty(a);
@@ -4561,15 +4617,13 @@ static void stop_bt_discovery_sync(App *a)
     if (!u->bt_discovering && !u->bt_discovery_stopping)
         return;
 
-    /* Any outstanding async reply is now irrelevant: we are shutting down. */
+    /* Any outstanding async reply is now irrelevant: we are shutting down.
+     * A StopDiscovery may already be in flight with bt_discovering cleared, so
+     * deliver the synchronous stop for either state before cancelling the
+     * shared cancellable in app_cleanup(). */
     a->discovery_gen++;
     u->bt_discovery_pending = 0;
     u->bt_discovery_stopping = 0;
-    if (!u->bt_discovering) {
-        u->bt_found_count = 0;
-        a->bt_poll_at = 0.0;
-        return;
-    }
 
     if (a->bt_bus && u->bt_adapter_path[0] && u->allow_mutation) {
         GError *err = NULL;
@@ -4649,6 +4703,8 @@ static void select_bt_adapter(App *a, int idx)
     a->discoverable_gen++;
     u->bt_discovery_pending = 0;
     u->bt_discovery_stopping = 0;
+    u->bt_power_pending = 0;
+    u->bt_discoverable_pending = 0;
 
     u->bt_found_hold = 0;
     u->bt_found_hold_until = 0.0;
@@ -4748,7 +4804,8 @@ static void start_bt_action(App *a, int kind, int row)
 {
     Ui *u = &a->ui;
     int total = u->bt_count + u->bt_found_count;
-    if (!u->bt_on || u->connect_open || u->connect_busy || u->pair_open ||
+    if (!u->bt_on || !u->allow_mutation || u->connect_open ||
+        u->connect_busy || u->pair_open ||
         u->wifi_action_kind != WIFI_ACTION_NONE ||
         a->bt_op || row < 0 || row >= total)
         return;
@@ -4769,6 +4826,7 @@ static void start_bt_action(App *a, int kind, int row)
     op->a = a;
     op->kind = kind;
     snprintf(op->name, sizeof op->name, "%s", d->name);
+    snprintf(op->mac, sizeof op->mac, "%s", d->mac);
     snprintf(op->path, sizeof op->path, "%s", d->path);
     /* Forget is an Adapter1.RemoveDevice call, so carry the device's own
      * parent adapter instead of assuming the currently selected one. */
@@ -5065,11 +5123,76 @@ static void paint_pair_caret(cairo_t *cr, Ui *u)
 
 /* ---- pairing agent replies ---------------------------------------- */
 
+struct BtAgentTrustOp {
+    BtAsyncOp base;
+    GDBusMethodInvocation *invocation;
+    char path[128];
+};
+
+/* A service authorization may be abandoned by BlueZ Cancel/Release or by
+ * shutdown while the Trusted write is still in flight. Never answer the
+ * stored invocation twice. */
+static void bt_agent_trust_abandon(App *a)
+{
+    BtAgentTrustOp *op = a->bt_agent_trust_op;
+    if (!op)
+        return;
+    op->invocation = NULL;
+    bt_async_untrack(a, &op->base);
+    op->base.a = NULL;       /* callback frees the orphan */
+    a->bt_agent_trust_op = NULL;
+}
+
+static void bt_agent_trust_cb(GObject *source, GAsyncResult *result,
+                              gpointer data)
+{
+    BtAgentTrustOp *op = data;
+    GError *err = NULL;
+    GVariant *reply = source ? g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err) : NULL;
+    if (reply)
+        g_variant_unref(reply);
+
+    if (!op->base.a) {
+        g_clear_error(&err);
+        g_free(op);
+        return;
+    }
+
+    App *a = op->base.a;
+    bt_async_untrack(a, &op->base);
+    if (a->bt_agent_trust_op == op)
+        a->bt_agent_trust_op = NULL;
+
+    GDBusMethodInvocation *inv = op->invocation;
+    op->invocation = NULL;
+    if (op->base.gen != a->bt_agent_gen || !inv) {
+        /* Do not leave BlueZ waiting if the agent was replaced mid-write. */
+        if (inv)
+            g_dbus_method_invocation_return_dbus_error(
+                inv, "org.bluez.Error.Canceled", "Pairing agent changed");
+        g_clear_error(&err);
+        g_free(op);
+        return;
+    }
+    if (err) {
+        fprintf(stderr, "jtnetworks: cannot trust %s for service: %s\n",
+                op->path, err->message);
+        g_dbus_method_invocation_return_dbus_error(
+            inv, "org.bluez.Error.Rejected", "Could not mark device trusted");
+        g_clear_error(&err);
+    } else {
+        g_dbus_method_invocation_return_value(inv, NULL);
+    }
+    g_free(op);
+}
+
 static void bt_agent_cancel(App *a)
 {
     Ui *u = &a->ui;
     a->bt_agent_display_only = 0;
     a->bt_agent_display_path[0] = 0;
+    bt_agent_trust_abandon(a);
 
     /* Match Blueman's replies: typed PIN/passkey and service authorization
      * denials are Rejected; confirmation/authorization denials are Canceled. */
@@ -5121,12 +5244,20 @@ static void bt_agent_submit(App *a)
     }
 
     /* Blueman's "Always accept" action marks the device Trusted before it
-     * answers AuthorizeService. Our compact popup uses ALWAYS for that same
-     * action, so remember the device path when the request arrived. */
-    if (kind == PAIR_MODAL_SERVICE && a->bt_bus && a->bt_agent_path[0])
-        bt_set_property(a->bt_bus, a->bt_cancel, a->bt_agent_path,
-                        BLUEZ_DEVICE_IFACE, "Trusted",
-                        g_variant_new_boolean(TRUE), bt_ignore_cb, NULL);
+     * answers AuthorizeService. Hold the reply until the property write has
+     * completed; replying first lets BlueZ authorize a service before Trusted
+     * is actually applied (or silently ignore a failed write). */
+    BtAgentTrustOp *trust_op = NULL;
+    if (kind == PAIR_MODAL_SERVICE && a->bt_bus && a->bt_agent_path[0]) {
+        trust_op = g_new0(BtAgentTrustOp, 1);
+        trust_op->base.a = a;
+        trust_op->base.gen = a->bt_agent_gen;
+        trust_op->invocation = inv;
+        snprintf(trust_op->path, sizeof trust_op->path, "%s",
+                 a->bt_agent_path);
+        a->bt_agent_trust_op = trust_op;
+        bt_async_track(a, &trust_op->base);
+    }
 
     if (kind == PAIR_MODAL_PIN) {
         g_dbus_method_invocation_return_value(
@@ -5135,7 +5266,7 @@ static void bt_agent_submit(App *a)
         guint32 passkey = (guint32)g_ascii_strtoull(u->pair_entry, NULL, 10);
         g_dbus_method_invocation_return_value(
             inv, g_variant_new("(u)", passkey));
-    } else {
+    } else if (!trust_op) {
         g_dbus_method_invocation_return_value(inv, NULL);
     }
 
@@ -5145,6 +5276,12 @@ static void bt_agent_submit(App *a)
     update_hover(a);
     update_cursor(a);
     mark_dirty(a);
+
+    if (trust_op)
+        bt_set_property(a->bt_bus, a->bt_cancel, trust_op->path,
+                        BLUEZ_DEVICE_IFACE, "Trusted",
+                        g_variant_new_boolean(TRUE), bt_agent_trust_cb,
+                        trust_op);
 }
 
 /* ---- pairing dialog hit tests ------------------------------------- */
@@ -5442,6 +5579,20 @@ static void bt_agent_footer_error(struct App *a)
     mark_dirty(a);
 }
 
+/* Drop only the local Agent1 object. Used when AgentManager1.RegisterAgent
+ * fails: leaving the object registered would make a later retry exit on the
+ * bt_agent_id guard and never ask BlueZ to register again. */
+static void bt_agent_drop_object(App *a)
+{
+    if (a->bt_agent_id && a->bt_bus)
+        g_dbus_connection_unregister_object(a->bt_bus, a->bt_agent_id);
+    a->bt_agent_id = 0;
+    if (a->bt_agent_info) {
+        g_dbus_node_info_unref(a->bt_agent_info);
+        a->bt_agent_info = NULL;
+    }
+}
+
 /* Keep our agent as BlueZ's default. Blueman requests default status after
  * registering; re-asserting it before Pair/Connect also covers another UI
  * taking the role (and changing the adapter IO capability) between actions. */
@@ -5454,7 +5605,7 @@ static void bt_agent_request_default(struct App *a)
     op->base.a = a;
     op->base.gen = a->bt_agent_gen;
     bt_async_track(a, &op->base);
-    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
+    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_AGENT_MANAGER_PATH,
                            BLUEZ_AGENT_MANAGER_IFACE, "RequestDefaultAgent",
                            g_variant_new("(o)", BLUEZ_AGENT_PATH),
                            NULL, G_DBUS_CALL_FLAGS_NONE, BT_SET_TIMEOUT_MS,
@@ -5534,6 +5685,8 @@ static void bt_agent_register_cb(GObject *source, GAsyncResult *result,
                 err->message);
         g_clear_error(&err);
         a->bt_agent_ok = 0;
+        bt_agent_cancel(a);
+        bt_agent_drop_object(a);
         bt_agent_footer_error(a);
         g_free(op);
         return;
@@ -5577,7 +5730,7 @@ static void bt_agent_register(App *a)
     op->base.a = a;
     op->base.gen = ++a->bt_agent_gen;
     bt_async_track(a, &op->base);
-    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
+    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_AGENT_MANAGER_PATH,
                            BLUEZ_AGENT_MANAGER_IFACE, "RegisterAgent",
                            g_variant_new("(os)", BLUEZ_AGENT_PATH,
                                          "KeyboardDisplay"),
@@ -5593,7 +5746,7 @@ static void bt_agent_unregister(App *a)
     if (a->bt_agent_id && a->bt_bus) {
         g_dbus_connection_unregister_object(a->bt_bus, a->bt_agent_id);
         a->bt_agent_id = 0;
-        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
+        g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_AGENT_MANAGER_PATH,
                                BLUEZ_AGENT_MANAGER_IFACE, "UnregisterAgent",
                                g_variant_new("(o)", BLUEZ_AGENT_PATH),
                                NULL, G_DBUS_CALL_FLAGS_NONE,
@@ -8293,157 +8446,6 @@ static void app_cleanup(App *a)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Preview / screenshot mode                                          */
-/* ------------------------------------------------------------------ */
-
-static void seed_demo(Ui *u)
-{
-    static const WifiNet demo_nets[4] = {
-        { .ssid = "JTLab-5G", .signal = 92, .security = "WPA3",
-          .connected = 1 },
-        { .ssid = "JTLab", .signal = 78, .security = "WPA2",
-          .connected = 0 },
-        { .ssid = "CoffeeHouse", .signal = 54, .security = "Open",
-          .connected = 0 },
-        { .ssid = "Neighbour", .signal = 31, .security = "WPA2",
-          .connected = 0 },
-    };
-    static const BtDev demo_bt[3] = {
-        { .name = "WH-1000XM4", .kind = DEV_HEADPHONES,
-          .connected = 1, .trusted = 1 },
-        { .name = "MX Master 3", .kind = DEV_MOUSE, .connected = 0 },
-        { .name = "Pixel Buds Pro", .kind = DEV_EARBUDS, .connected = 0 },
-    };
-
-    if (u->wifi_on) {
-        for (int i = 0; i < 4 && u->net_count < 4; i++) {
-            int dup = 0;
-            for (int j = 0; j < u->net_count; j++)
-                if (!strcmp(u->nets[j].ssid, demo_nets[i].ssid))
-                    dup = 1;
-            if (!dup)
-                u->nets[u->net_count++] = demo_nets[i];
-        }
-        if (u->net_count > 0 && !u->wifi_connected) {
-            u->wifi_connected = 1;
-            u->signal = u->nets[0].signal;
-            snprintf(u->ssid, sizeof u->ssid, "%s", u->nets[0].ssid);
-            snprintf(u->security, sizeof u->security, "%s",
-                     u->nets[0].security);
-        }
-    }
-    if (u->wifi_on && u->wifi_connected && !u->ip[0])
-        snprintf(u->ip, sizeof u->ip, "192.168.1.42");
-
-    if (u->bt_on && u->adapter_count == 0) {
-        BtAdapter *hci0 = &u->adapters[0];
-        BtAdapter *hci1 = &u->adapters[1];
-        snprintf(hci0->path, sizeof hci0->path, "/org/bluez/hci0");
-        snprintf(hci0->id, sizeof hci0->id, "hci0");
-        snprintf(hci0->name, sizeof hci0->name, "BlueZ 5.87");
-        hci0->powered = 1;
-        snprintf(hci1->path, sizeof hci1->path, "/org/bluez/hci1");
-        snprintf(hci1->id, sizeof hci1->id, "hci1");
-        snprintf(hci1->name, sizeof hci1->name, "USB Adapter");
-        hci1->powered = 1;
-        u->adapter_count = 2;
-        u->adapter_sel = 0;
-        snprintf(u->adapter_sel_path, sizeof u->adapter_sel_path, "%s",
-                 hci0->path);
-    }
-    if (u->bt_on && u->bt_count == 0) {
-        memcpy(u->bt, demo_bt, sizeof demo_bt);
-        for (int i = 0; i < 3; i++)
-            snprintf(u->bt[i].adapter_path, sizeof u->bt[i].adapter_path,
-                     "%s", u->adapter_sel_path);
-        u->bt_count = 3;
-        u->bt_paired_total = 3;
-    }
-    if (u->bt_on && u->bt_count > 0 && u->bt_paired_total < u->bt_count)
-        u->bt_paired_total = u->bt_count;
-    if (u->bt_on && !u->bt_name[0]) {
-        snprintf(u->bt_name, sizeof u->bt_name, "BlueZ 5.87");
-        if (!u->bt_adapter_id[0])
-            snprintf(u->bt_adapter_id, sizeof u->bt_adapter_id, "hci0");
-        if (!u->bt_adapter_path[0])
-            snprintf(u->bt_adapter_path, sizeof u->bt_adapter_path,
-                     "/org/bluez/hci0");
-    }
-}
-
-static int write_screenshot(const char *path, const char *tab_name, int off)
-{
-    Ui u;
-    memset(&u, 0, sizeof u);
-    u.tab = (tab_name && (!strcmp(tab_name, "bluetooth") ||
-                          !strcmp(tab_name, "bt"))) ? TAB_BLUETOOTH : TAB_WIFI;
-    u.tab_mix = u.tab == TAB_BLUETOOTH ? 1.0 : 0.0;
-    u.wifi_on = 1;
-    u.bt_on = 1;
-    u.wifi_k = 1.0;
-    u.bt_k = 1.0;
-    u.hover_nav = -1;
-    u.hover_row = -1;
-    u.wifi_scan_anim_until = -10.0;
-    u.t = 2.35;
-    u.deco_t = 2.35;
-
-    NMClient *nm = nm_client_new(NULL, NULL);
-    GError *bt_err = NULL;
-    GDBusConnection *bt = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &bt_err);
-    g_clear_error(&bt_err);
-    sys_refresh(&u, nm, bt, NULL);
-    g_clear_object(&bt);
-    if (nm)
-        g_object_unref(nm);
-    u.wifi_on = 1;
-    u.bt_on = 1;
-    u.wifi_k = 1.0;
-    u.bt_k = 1.0;
-    if (off) {
-        if (u.tab == TAB_WIFI) {
-            u.wifi_on = 0;
-            u.wifi_k = 0.0;
-        } else {
-            u.bt_on = 0;
-            u.bt_k = 0.0;
-            u.bt_discovering = 0;
-            u.bt_discovery_pending = 0;
-            u.bt_discovery_stopping = 0;
-            u.bt_found_count = 0;
-        }
-    } else {
-        seed_demo(&u);
-    }
-
-    cairo_surface_t *surf = cairo_image_surface_create(
-        CAIRO_FORMAT_ARGB32, (int)WIN_W, (int)WIN_H);
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        fprintf(stderr, "jtnetworks: could not create screenshot surface\n");
-        return 1;
-    }
-    cairo_t *cr = cairo_create(surf);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    rgba(cr, 0x1A1A1C, 1.0);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-
-    paint_content(cr, &u);
-    cairo_destroy(cr);
-
-    cairo_status_t st = cairo_surface_write_to_png(surf, path);
-    cairo_surface_destroy(surf);
-    if (st != CAIRO_STATUS_SUCCESS) {
-        fprintf(stderr, "jtnetworks: could not write %s: %s\n",
-                path, cairo_status_to_string(st));
-        return 1;
-    }
-    printf("wrote %s\n", path);
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
 /*  Main loop                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -8482,14 +8484,10 @@ int main(int argc, char **argv)
         return 2;
 
     if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
-        printf("usage: %s [ACCENT] [rainbow] [--screenshot PATH "
-               "[wifi|bluetooth] [on|off]]\n\n"
+        printf("usage: %s [ACCENT] [rainbow]\n\n"
                "  ACCENT              #RRGGBB or RRGGBB, for example '#748382'\n"
                "  --accent COLOR      explicit form of ACCENT\n"
-               "  rainbow             cycle accent colours (or --rainbow)\n"
-               "  --screenshot PATH   render a preview frame to PATH and exit\n"
-               "                     optional tab: wifi (default) or bluetooth\n"
-               "                     optional state: on (default) or off\n\n"
+               "  rainbow             cycle accent colours (or --rainbow)\n\n"
                "the default accent is #E8A03C (amber)\n\n"
                "controls: Tab/1/2 switch, Space/Enter toggle, S scan, Esc/q quit\n"
                "          click a Wi-Fi row to connect; type password, Enter connects\n"
@@ -8499,17 +8497,6 @@ int main(int argc, char **argv)
                 "             jtnetworksctl rainbow [on|off|toggle]\n"
                "requires a Wayland compositor supporting xdg-shell\n", argv[0]);
         return 0;
-    }
-
-    if (argc >= 2 && !strcmp(argv[1], "--screenshot")) {
-        if (argc < 3) {
-            fprintf(stderr, "usage: %s --screenshot PATH [wifi|bluetooth] "
-                            "[on|off]\n", argv[0]);
-            return 2;
-        }
-        const char *tab = argc >= 4 ? argv[3] : NULL;
-        int off = argc >= 5 && !strcmp(argv[4], "off");
-        return write_screenshot(argv[2], tab, off);
     }
 
     App a;
