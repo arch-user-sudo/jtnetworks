@@ -529,25 +529,36 @@ typedef struct {
 static FontEnt g_fonts[FONT_CACHE];
 static int g_font_count;
 
-static PangoFontDescription *font_get(double size, int weight)
+static void font_apply(PangoLayout *l, double size, int weight)
 {
     int key = (int)lround(size * 10.0) * 10000 + weight;
+    PangoFontDescription *fd = NULL;
+    int transient = 0;
 
     for (int i = 0; i < g_font_count; i++)
-        if (g_fonts[i].key == key)
-            return g_fonts[i].fd;
+        if (g_fonts[i].key == key) {
+            fd = g_fonts[i].fd;
+            break;
+        }
 
-    PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, FONT_FAMILY);
-    pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
-    pango_font_description_set_weight(fd, (PangoWeight)weight);
+    if (!fd) {
+        fd = pango_font_description_new();
+        pango_font_description_set_family(fd, FONT_FAMILY);
+        pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
+        pango_font_description_set_weight(fd, (PangoWeight)weight);
 
-    if (g_font_count < FONT_CACHE) {
-        g_fonts[g_font_count].key = key;
-        g_fonts[g_font_count].fd = fd;
-        g_font_count++;
+        if (g_font_count < FONT_CACHE) {
+            g_fonts[g_font_count].key = key;
+            g_fonts[g_font_count].fd = fd;
+            g_font_count++;
+        } else {
+            transient = 1;     /* layout copies the description */
+        }
     }
-    return fd;
+
+    pango_layout_set_font_description(l, fd);
+    if (transient)
+        pango_font_description_free(fd);
 }
 
 static PangoLayout *layout_make(cairo_t *cr, const char *text,
@@ -555,7 +566,7 @@ static PangoLayout *layout_make(cairo_t *cr, const char *text,
 {
     PangoLayout *l = pango_cairo_create_layout(cr);
     font_antialias_off(l);
-    pango_layout_set_font_description(l, font_get(size, weight));
+    font_apply(l, size, weight);
     pango_layout_set_text(l, text, -1);
 
     if (spacing > 0.0) {
@@ -808,7 +819,8 @@ typedef struct {
     /* Bluetooth adapter picker */
     int bt_picker_open;
     int bt_picker_from_card;
-    int bt_picker_item;        /* highlighted adapter, -1 none */
+    int bt_picker_item;        /* effective highlight, -1 none */
+    int bt_picker_key_item;    /* keyboard selection, independent of pointer */
 
     double ptr_x;
     double ptr_y;
@@ -3184,6 +3196,7 @@ struct App {
     Ui ui;
 
     NMClient *nm;
+    GPtrArray *nm_wifi_devs;  /* watched Wi-Fi devices, held for cleanup */
     GCancellable *net_cancel;
     int net_pending;
     int scan_pending;
@@ -3208,6 +3221,9 @@ struct App {
     /* BlueZ integration: system-bus connection and signal subscriptions. */
     GDBusConnection *bt_bus;
     GCancellable *bt_cancel;
+    /* Independent BlueZ calls (discoverable, discovery, agent registration)
+     * are tracked here so shutdown can detach them before cancellation. */
+    GPtrArray *bt_async_ops;
     gulong bt_prop_sig;
     gulong bt_om_sig;
     gulong bt_name_sig;
@@ -3386,6 +3402,14 @@ static void nm_wifi_device_watch(App *a, NMDevice *dev)
 {
     if (!dev || !NM_IS_DEVICE_WIFI(dev))
         return;
+
+    if (!a->nm_wifi_devs)
+        a->nm_wifi_devs = g_ptr_array_new_with_free_func(g_object_unref);
+    for (guint i = 0; i < a->nm_wifi_devs->len; i++)
+        if (g_ptr_array_index(a->nm_wifi_devs, i) == dev)
+            return;             /* already watched; avoid duplicate handlers */
+    g_ptr_array_add(a->nm_wifi_devs, g_object_ref(dev));
+
     g_signal_connect(dev, "access-point-added",
                      G_CALLBACK(nm_changed_cb), a);
     g_signal_connect(dev, "access-point-removed",
@@ -3415,6 +3439,40 @@ struct BtOp {
     int pair_phase;         /* BtPairPhase while chaining a Nearby PAIR */
     int on;
 };
+
+/* Header shared by the independent one-shot BlueZ ops. Keeping them in a
+ * registry lets shutdown null op->a before any callback can run, so a late
+ * reply can never dereference the stack App. */
+typedef struct {
+    App *a;
+    uint64_t gen;
+} BtAsyncOp;
+
+static void bt_async_track(App *a, BtAsyncOp *op)
+{
+    if (!a->bt_async_ops)
+        a->bt_async_ops = g_ptr_array_new();
+    g_ptr_array_add(a->bt_async_ops, op);
+}
+
+static void bt_async_untrack(App *a, BtAsyncOp *op)
+{
+    if (a && a->bt_async_ops)
+        g_ptr_array_remove_fast(a->bt_async_ops, op);
+}
+
+static void bt_async_detach_all(App *a)
+{
+    if (!a->bt_async_ops)
+        return;
+    for (guint i = 0; i < a->bt_async_ops->len; i++) {
+        BtAsyncOp *base = g_ptr_array_index(a->bt_async_ops, i);
+        base->a = NULL;
+    }
+    g_ptr_array_set_size(a->bt_async_ops, 0);
+    g_ptr_array_unref(a->bt_async_ops);
+    a->bt_async_ops = NULL;
+}
 
 static void bt_ignore_cb(GObject *source, GAsyncResult *result,
                          gpointer user_data)
@@ -3554,6 +3612,34 @@ static void bt_dev_drop(BtDev *arr, int *count, int idx)
             sizeof(BtDev) * (size_t)(*count - idx - 1));
     memset(&arr[*count - 1], 0, sizeof(BtDev));
     (*count)--;
+}
+
+/* BlueZ/ObjectManager does not promise a stable object order. Reuse the
+ * previous Nearby order by MAC and append only genuinely new devices, so a
+ * row does not move under the pointer while someone is aiming at CONNECT.
+ * Known rows still get their latest path/name/kind from BlueZ. */
+static void bt_found_stable_order(Ui *u, BtDev *found, int fc)
+{
+    BtDev ordered[MAX_BT_FOUND];
+    int oc = 0;
+
+    for (int i = 0; i < u->bt_found_count && oc < MAX_BT_FOUND; i++) {
+        int j = bt_dev_index(found, fc, u->bt_found[i].mac);
+        if (j < 0)
+            continue;                 /* device went away */
+        ordered[oc++] = found[j];
+        found[j].mac[0] = 0;          /* consumed; won't be appended as new */
+    }
+
+    for (int i = 0; i < fc && oc < MAX_BT_FOUND; i++) {
+        if (!found[i].mac[0])
+            continue;                 /* already carried over above */
+        ordered[oc++] = found[i];
+    }
+
+    memcpy(found, ordered, sizeof(BtDev) * (size_t)oc);
+    for (int i = oc; i < fc; i++)
+        memset(&found[i], 0, sizeof(BtDev));
 }
 
 /* BlueZ reports a device's parent adapter as the Device1.Adapter property.
@@ -3828,6 +3914,7 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
             if (bt_dev_index(tmp, tc, u->bt_found[i].mac) >= 0)
                 bt_dev_drop(u->bt_found, &u->bt_found_count, i);
     } else if (u->bt_discovering) {
+        bt_found_stable_order(u, found, fc);
         memcpy(u->bt_found, found, sizeof(BtDev) * (size_t)fc);
         u->bt_found_count = fc;
     } else {
@@ -3977,7 +4064,9 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
             a->ui.adapter_sel = -1;
             a->ui.adapter_sel_path[0] = 0;
             a->ui.bt_picker_open = 0;
+            a->ui.bt_picker_from_card = 0;
             a->ui.bt_picker_item = -1;
+            a->ui.bt_picker_key_item = -1;
             bt_agent_cancel(a);
             update_hover(a);
             update_cursor(a);
@@ -4231,8 +4320,7 @@ static void set_bt_radio(App *a, int on)
 /* Clicking the DISCOVERABLE value changes the Adapter1 property directly.
  * This is independent of the powered/device-action op queue. */
 typedef struct {
-    App *a;
-    uint64_t gen;
+    BtAsyncOp base;
     int on;
 } BtDiscoverableOp;
 
@@ -4240,15 +4328,23 @@ static void bt_discoverable_cb(GObject *source, GAsyncResult *result,
                                gpointer data)
 {
     BtDiscoverableOp *op = data;
-    App *a = op->a;
-    Ui *u = &a->ui;
     GError *err = NULL;
     GVariant *reply = source ? g_dbus_connection_call_finish(
         G_DBUS_CONNECTION(source), result, &err) : NULL;
     if (reply)
         g_variant_unref(reply);
 
-    if (op->gen != a->discoverable_gen) {
+    /* Shutdown detaches every tracked op before cancelling the bus calls. */
+    if (!op->base.a) {
+        g_clear_error(&err);
+        g_free(op);
+        return;
+    }
+
+    App *a = op->base.a;
+    bt_async_untrack(a, &op->base);
+
+    if (op->base.gen != a->discoverable_gen) {
         g_clear_error(&err);
         g_free(op);
         return;
@@ -4259,6 +4355,7 @@ static void bt_discoverable_cb(GObject *source, GAsyncResult *result,
         return;
     }
 
+    Ui *u = &a->ui;
     char msg[256] = { 0 };
     if (err) {
         snprintf(msg, sizeof msg, "%s", err->message);
@@ -4298,9 +4395,10 @@ static void set_bt_discoverable(App *a, int on)
     }
 
     BtDiscoverableOp *op = g_new0(BtDiscoverableOp, 1);
-    op->a = a;
-    op->gen = ++a->discoverable_gen;
+    op->base.a = a;
+    op->base.gen = ++a->discoverable_gen;
     op->on = on;
+    bt_async_track(a, &op->base);
     u->bt_discoverable = on;          /* optimistic, like the radio toggle */
 
     /* Keep it discoverable until clicked again instead of expiring with
@@ -4318,28 +4416,37 @@ static void set_bt_discoverable(App *a, int on)
 /* ---- device discovery --------------------------------------------- */
 
 typedef struct {
-    App *a;
-    uint64_t gen;
+    BtAsyncOp base;
     int start;
 } BtDiscoveryOp;
 
 static void bt_discovery_cb(GObject *source, GAsyncResult *result, gpointer data)
 {
     BtDiscoveryOp *op = data;
-    App *a = op->a;
-    Ui *u = &a->ui;
     GError *err = NULL;
     GVariant *reply = source ? g_dbus_connection_call_finish(
         G_DBUS_CONNECTION(source), result, &err) : NULL;
-    /* Ignore replies from a scan the user has already superseded; without a
-     * generation token an old Start/Stop reply can roll back a newer one. */
-    if (op->gen != a->discovery_gen) {
+    if (reply)
+        g_variant_unref(reply);
+
+    /* Shutdown detaches every tracked op before cancelling the bus calls. */
+    if (!op->base.a) {
         g_clear_error(&err);
-        if (reply)
-            g_variant_unref(reply);
         g_free(op);
         return;
     }
+
+    App *a = op->base.a;
+    bt_async_untrack(a, &op->base);
+
+    /* Ignore replies from a scan the user has already superseded; without a
+     * generation token an old Start/Stop reply can roll back a newer one. */
+    if (op->base.gen != a->discovery_gen) {
+        g_clear_error(&err);
+        g_free(op);
+        return;
+    }
+    Ui *u = &a->ui;
     if (op->start)
         u->bt_discovery_pending = 0;
     else
@@ -4353,8 +4460,6 @@ static void bt_discovery_cb(GObject *source, GAsyncResult *result, gpointer data
     if (err)
         snprintf(msg, sizeof msg, "%s", err->message);
     g_clear_error(&err);
-    if (reply)
-        g_variant_unref(reply);
 
     if (msg[0]) {
         u->bt_msg_ok = 0;
@@ -4388,9 +4493,10 @@ static void start_bt_discovery(App *a)
         return;
 
     BtDiscoveryOp *op = g_new0(BtDiscoveryOp, 1);
-    op->a = a;
-    op->gen = ++a->discovery_gen;
+    op->base.a = a;
+    op->base.gen = ++a->discovery_gen;
     op->start = 1;
+    bt_async_track(a, &op->base);
 
     u->bt_discovering = 1;
     u->bt_discovery_pending = 1;
@@ -4431,9 +4537,10 @@ static void stop_bt_discovery(App *a)
 
     if (a->bt_bus && u->bt_adapter_path[0] && u->allow_mutation) {
         BtDiscoveryOp *op = g_new0(BtDiscoveryOp, 1);
-        op->a = a;
-        op->gen = ++a->discovery_gen;
+        op->base.a = a;
+        op->base.gen = ++a->discovery_gen;
         op->start = 0;
+        bt_async_track(a, &op->base);
         g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, u->bt_adapter_path,
                                BLUEZ_ADAPTER_IFACE, "StopDiscovery", NULL, NULL,
                                G_DBUS_CALL_FLAGS_NONE, BT_SET_TIMEOUT_MS,
@@ -4493,11 +4600,13 @@ static void toggle_bt_discovery(App *a)
 static void bt_picker_close(App *a)
 {
     Ui *u = &a->ui;
-    if (!u->bt_picker_open && u->bt_picker_item < 0)
+    if (!u->bt_picker_open && u->bt_picker_item < 0 &&
+        u->bt_picker_key_item < 0)
         return;
     u->bt_picker_open = 0;
     u->bt_picker_from_card = 0;
     u->bt_picker_item = -1;
+    u->bt_picker_key_item = -1;
     update_hover(a);
     update_cursor(a);
     mark_dirty(a);
@@ -4511,6 +4620,7 @@ static void bt_picker_show(App *a, int from_card)
         return;
     u->bt_picker_open = 1;
     u->bt_picker_from_card = from_card ? 1 : 0;
+    u->bt_picker_key_item = u->adapter_sel;
     u->bt_picker_item = u->adapter_sel;
     update_hover(a);
     update_cursor(a);
@@ -4568,7 +4678,8 @@ static void bt_picker_key(App *a, uint32_t key)
     if (u->adapter_count <= 0)
         return;
 
-    int item = u->bt_picker_item >= 0 ? u->bt_picker_item : u->adapter_sel;
+    int item = u->bt_picker_key_item >= 0 ? u->bt_picker_key_item :
+                                            u->adapter_sel;
     if (sym == XKB_KEY_Up || sym == XKB_KEY_k || sym == XKB_KEY_K) {
         item--;
         if (item < 0)
@@ -4584,7 +4695,7 @@ static void bt_picker_key(App *a, uint32_t key)
     } else {
         return;
     }
-    u->bt_picker_item = item;
+    u->bt_picker_key_item = item;
     update_hover(a);
     update_cursor(a);
     mark_dirty(a);
@@ -5312,8 +5423,7 @@ static const GDBusInterfaceVTable bt_agent_vtable = {
 };
 
 typedef struct {
-    App *a;
-    uint64_t gen;
+    BtAsyncOp base;
 } BtAgentRegisterOp;
 
 static void bt_agent_default_cb(GObject *source, GAsyncResult *result,
@@ -5341,8 +5451,9 @@ static void bt_agent_request_default(struct App *a)
         return;
 
     BtAgentRegisterOp *op = g_new0(BtAgentRegisterOp, 1);
-    op->a = a;
-    op->gen = a->bt_agent_gen;
+    op->base.a = a;
+    op->base.gen = a->bt_agent_gen;
+    bt_async_track(a, &op->base);
     g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
                            BLUEZ_AGENT_MANAGER_IFACE, "RequestDefaultAgent",
                            g_variant_new("(o)", BLUEZ_AGENT_PATH),
@@ -5354,18 +5465,25 @@ static void bt_agent_default_cb(GObject *source, GAsyncResult *result,
                                 gpointer data)
 {
     BtAgentRegisterOp *op = data;
-    App *a = op->a;
-    uint64_t gen = op->gen;
     GError *err = NULL;
     GVariant *reply = source ? g_dbus_connection_call_finish(
         G_DBUS_CONNECTION(source), result, &err) : NULL;
-
-    g_free(op);
     if (reply)
         g_variant_unref(reply);
 
-    if (gen != a->bt_agent_gen || !a->bt_agent_id) {
+    /* Shutdown detaches every tracked op before cancelling the bus calls. */
+    if (!op->base.a) {
         g_clear_error(&err);
+        g_free(op);
+        return;
+    }
+
+    App *a = op->base.a;
+    bt_async_untrack(a, &op->base);
+
+    if (op->base.gen != a->bt_agent_gen || !a->bt_agent_id) {
+        g_clear_error(&err);
+        g_free(op);
         return;
     }
     if (err) {
@@ -5374,9 +5492,11 @@ static void bt_agent_default_cb(GObject *source, GAsyncResult *result,
         fprintf(stderr, "jtnetworks: cannot make pairing agent default: %s\n",
                 err->message);
         g_clear_error(&err);
+        g_free(op);
         return;
     }
     g_clear_error(&err);
+    g_free(op);
 }
 
 /* BlueZ uses the agent registered by the D-Bus caller for actions started
@@ -5388,18 +5508,25 @@ static void bt_agent_register_cb(GObject *source, GAsyncResult *result,
                                  gpointer data)
 {
     BtAgentRegisterOp *op = data;
-    App *a = op->a;
-    uint64_t gen = op->gen;
     GError *err = NULL;
     GVariant *reply = source ? g_dbus_connection_call_finish(
         G_DBUS_CONNECTION(source), result, &err) : NULL;
-
-    g_free(op);
     if (reply)
         g_variant_unref(reply);
 
-    if (gen != a->bt_agent_gen || !a->bt_agent_id) {
+    /* Shutdown detaches every tracked op before cancelling the bus calls. */
+    if (!op->base.a) {
         g_clear_error(&err);
+        g_free(op);
+        return;
+    }
+
+    App *a = op->base.a;
+    bt_async_untrack(a, &op->base);
+
+    if (op->base.gen != a->bt_agent_gen || !a->bt_agent_id) {
+        g_clear_error(&err);
+        g_free(op);
         return;
     }
     if (err) {
@@ -5408,10 +5535,12 @@ static void bt_agent_register_cb(GObject *source, GAsyncResult *result,
         g_clear_error(&err);
         a->bt_agent_ok = 0;
         bt_agent_footer_error(a);
+        g_free(op);
         return;
     }
     g_clear_error(&err);
     a->bt_agent_ok = 1;
+    g_free(op);
     bt_agent_request_default(a);
 }
 
@@ -5445,8 +5574,9 @@ static void bt_agent_register(App *a)
     }
 
     BtAgentRegisterOp *op = g_new0(BtAgentRegisterOp, 1);
-    op->a = a;
-    op->gen = ++a->bt_agent_gen;
+    op->base.a = a;
+    op->base.gen = ++a->bt_agent_gen;
+    bt_async_track(a, &op->base);
     g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
                            BLUEZ_AGENT_MANAGER_IFACE, "RegisterAgent",
                            g_variant_new("(os)", BLUEZ_AGENT_PATH,
@@ -6857,6 +6987,7 @@ static int update_hover(App *a)
         SET_HOVER(hover_bt_adapter, 0);
         SET_HOVER(hover_bt_adapter_card, 0);
         SET_HOVER(bt_picker_item, -1);
+        SET_HOVER(bt_picker_key_item, -1);
         SET_HOVER(hover_row, -1);
         SET_HOVER(hover_row_action, WIFI_ACTION_NONE);
         SET_HOVER(hover_row_action_idx, -1);
@@ -6879,6 +7010,7 @@ static int update_hover(App *a)
         SET_HOVER(hover_bt_adapter, 0);
         SET_HOVER(hover_bt_adapter_card, 0);
         SET_HOVER(bt_picker_item, -1);
+        SET_HOVER(bt_picker_key_item, -1);
         SET_HOVER(hover_row, -1);
         SET_HOVER(hover_row_action, WIFI_ACTION_NONE);
         SET_HOVER(hover_row_action_idx, -1);
@@ -6890,6 +7022,11 @@ static int update_hover(App *a)
 
     if (a->ui.bt_picker_open) {
         int adapter_hit = hit_bt_adapter(a, x, y);
+        int picker_hit = hit_bt_picker_item(a, x, y);
+        /* Pointer hover wins while it is over the menu; otherwise keep the
+         * keyboard selection so hover refreshes cannot erase it. */
+        int picker_item = picker_hit >= 0 ? picker_hit :
+                                            a->ui.bt_picker_key_item;
         SET_HOVER(hover_nav, -1);
         SET_HOVER(hover_toggle, 0);
         SET_HOVER(hover_scan, 0);
@@ -6898,7 +7035,7 @@ static int update_hover(App *a)
         SET_HOVER(hover_bt_discoverable, 0);
         SET_HOVER(hover_bt_adapter, adapter_hit == 1);
         SET_HOVER(hover_bt_adapter_card, adapter_hit == 2);
-        SET_HOVER(bt_picker_item, hit_bt_picker_item(a, x, y));
+        SET_HOVER(bt_picker_item, picker_item);
         SET_HOVER(hover_row, -1);
         SET_HOVER(hover_row_action, WIFI_ACTION_NONE);
         SET_HOVER(hover_row_action_idx, -1);
@@ -6921,6 +7058,7 @@ static int update_hover(App *a)
     SET_HOVER(hover_bt_adapter, adapter_hit == 1);
     SET_HOVER(hover_bt_adapter_card, adapter_hit == 2);
     SET_HOVER(bt_picker_item, -1);
+    SET_HOVER(bt_picker_key_item, -1);
     int row = hit_row(a, x, y);
     int row_action = hit_row_action(&a->ui, row, x, y);
     SET_HOVER(hover_row, row);
@@ -8047,6 +8185,9 @@ static void app_cleanup(App *a)
     ctl_cleanup(a);
     stop_bt_discovery_sync(a);
     bt_agent_unregister(a);
+    /* Detach independent BlueZ ops before cancelling so any late callback
+     * frees its own op without touching the dying App. */
+    bt_async_detach_all(a);
     bt_cancel_op(a);
     if (a->frame_cb) {
         wl_callback_destroy(a->frame_cb);
@@ -8055,6 +8196,16 @@ static void app_cleanup(App *a)
     if (a->net_cancel) {
         g_cancellable_cancel(a->net_cancel);
         g_clear_object(&a->net_cancel);
+    }
+    if (a->nm_wifi_devs) {
+        /* The device handlers carry the stack App as user_data, so they must
+         * be disconnected before the App (and the client) go away. */
+        for (guint i = 0; i < a->nm_wifi_devs->len; i++) {
+            gpointer dev = g_ptr_array_index(a->nm_wifi_devs, i);
+            g_signal_handlers_disconnect_by_data(dev, a);
+        }
+        g_ptr_array_unref(a->nm_wifi_devs);
+        a->nm_wifi_devs = NULL;
     }
     if (a->nm) {
         g_signal_handlers_disconnect_by_data(a->nm, a);
