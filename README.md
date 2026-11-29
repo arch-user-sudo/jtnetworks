@@ -23,6 +23,8 @@ It is a Wayland client only. There is no GTK, Qt, X11, or web view.
   **CONNECT**, **DISCONNECT**, **TRUST**, and **FORGET** actions. **PAIR** on
   a new device uses the same one-shot BlueZ calls as Blueman: `Pair`,
   `Properties.Set("Trusted", true)`, then `Connect`.
+- Successful Pair, Trust, or Connect actions remember the device for automatic
+  reconnect on later runs. **DISCONNECT** and **FORGET** remove that remembering.
 - Blueman-style adapter picker: click the hero **ADAPTER** value or the
   bottom adapter card to switch between BlueZ adapters. Paired and nearby
   rows only show devices belonging to the selected adapter.
@@ -152,6 +154,16 @@ BlueZ; the row then shows `( trusted )`. **PAIR** on a discovered device calls
 `Device1.Pair`, writes `Trusted=true` through D-Bus, and then calls
 `Device1.Connect`. **FORGET** removes the pairing via
 `Adapter1.RemoveDevice` on the device's own adapter.
+
+A successful Pair, Trust, or Connect stores the device as auto-connect in the
+same state file as the window geometry, keyed by the adapter address rather
+than `hci0`/`hci1`. While the panel is running, it retries those remembered
+devices about every 15 seconds and connects only devices BlueZ still reports as
+paired, trusted, powered, and disconnected. On the first run, devices that were
+already paired and trusted in BlueZ are added to that list automatically.
+Clicking **DISCONNECT** or **FORGET** removes the device from that list. This is
+a retry inside the panel; it does not add a background service or power on
+adapters at boot.
 
 Click the hero **ADAPTER** value or the bottom adapter card to open a picker
 listing every BlueZ adapter, with its power/discovery state. Click an adapter

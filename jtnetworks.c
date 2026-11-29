@@ -86,6 +86,8 @@
 #define BT_PAIR_TIMEOUT_MS         120000
 #define BT_SET_TIMEOUT_MS          5000
 #define BT_STOP_TIMEOUT_MS         1500
+#define BT_AUTO_CONNECT_TIMEOUT_MS 10000
+#define BT_AUTO_INTERVAL_SEC       15.0
 #define WIFI_SCAN_ANIM_MIN_SECONDS 2.0
 
 /* In-flight Bluetooth operations, tracked like the libnm async ops. */
@@ -226,6 +228,7 @@ static double rainbow_start = 0.0;
 #define MAX_BT   4
 #define MAX_BT_FOUND 8
 #define MAX_BT_ADAPTERS 8
+#define MAX_BT_AUTO 32
 
 #define R_(h) ((((h) >> 16) & 0xFF) / 255.0)
 #define G_(h) ((((h) >> 8) & 0xFF) / 255.0)
@@ -690,6 +693,7 @@ typedef struct BtOp BtOp;
 typedef struct {
     char path[128];         /* /org/bluez/hciN */
     char id[32];            /* hciN */
+    char address[24];       /* Adapter1.Address */
     char name[96];          /* Adapter1 Alias / Name */
     int powered;
     int discoverable;
@@ -702,10 +706,19 @@ typedef struct {
     char addr_type[16];     /* BlueZ AddressType: public / random */
     char path[128];         /* BlueZ Device1 object path */
     char adapter_path[128]; /* parent Adapter1 object path */
+    char adapter_address[24]; /* Adapter1.Address, stable across hci renumbering */
     DevKind kind;
     int connected;
     int trusted;
 } BtDev;
+
+/* Devices the user has paired/connected here and should come back after a
+ * reboot. Keyed by adapter address, not hciN, so dongle order changes do not
+ * break the entry. */
+typedef struct {
+    char adapter[24];
+    char mac[24];
+} BtAuto;
 
 typedef struct {
     double t;       /* wall clock, used by timed UI actions */
@@ -3250,6 +3263,10 @@ struct App {
     uint64_t bt_agent_gen;      /* ignores stale registration callbacks */
     double bt_poll_at;          /* periodic refresh while scanning */
     double bt_refresh_at;       /* coalesced refresh after BlueZ signals */
+    BtAuto bt_auto[MAX_BT_AUTO]; /* persisted auto-connect choices */
+    int bt_auto_count;
+    int bt_auto_migrated;       /* existing trusted devices adopted once */
+    double bt_auto_at;          /* next reconnect attempt, 0 when disabled */
 
     int ctl_fd;
     int ctl_client_fd;
@@ -3318,6 +3335,29 @@ state_load(App *a)
 
     char line[256];
     while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "autoconnect=", 12)) {
+            char adapter[24], mac[24];
+            if (sscanf(line + 12, "%23s %23s", adapter, mac) != 2 ||
+                !adapter[0] || !mac[0] || a->bt_auto_count >= MAX_BT_AUTO)
+                continue;
+            int duplicate = 0;
+            for (int i = 0; i < a->bt_auto_count; i++) {
+                if (!g_ascii_strcasecmp(a->bt_auto[i].adapter, adapter) &&
+                    !g_ascii_strcasecmp(a->bt_auto[i].mac, mac)) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                snprintf(a->bt_auto[a->bt_auto_count].adapter,
+                         sizeof a->bt_auto[0].adapter, "%s", adapter);
+                snprintf(a->bt_auto[a->bt_auto_count].mac,
+                         sizeof a->bt_auto[0].mac, "%s", mac);
+                a->bt_auto_count++;
+            }
+            continue;
+        }
+
         char key[64];
         int value;
         if (sscanf(line, " %63[^= \t] = %d", key, &value) != 2)
@@ -3328,6 +3368,8 @@ state_load(App *a)
             a->state_h = value;
         else if (!strcmp(key, "maximized"))
             a->state_maximized = value != 0;
+        else if (!strcmp(key, "auto_migrated"))
+            a->bt_auto_migrated = value != 0;
     }
     fclose(f);
 }
@@ -3360,8 +3402,11 @@ state_save(App *a)
         return;
     }
 
-    fprintf(f, "width=%d\nheight=%d\nmaximized=%d\n",
-            a->state_w, a->state_h, a->state_maximized);
+    fprintf(f, "width=%d\nheight=%d\nmaximized=%d\nauto_migrated=%d\n",
+            a->state_w, a->state_h, a->state_maximized, a->bt_auto_migrated);
+    for (int i = 0; i < a->bt_auto_count; i++)
+        fprintf(f, "autoconnect=%s %s\n",
+                a->bt_auto[i].adapter, a->bt_auto[i].mac);
     fclose(f);
 }
 
@@ -3441,6 +3486,7 @@ struct BtOp {
     char mac[32];           /* stable identity across BlueZ object replacement */
     char path[128];
     char adapter_path[128]; /* parent adapter, for Adapter1.RemoveDevice */
+    char adapter_address[24]; /* stable adapter identity for auto-connect */
     int from_found;
     int pair_phase;         /* BtPairPhase while chaining a Nearby PAIR */
     int on;
@@ -3490,6 +3536,208 @@ static void bt_ignore_cb(GObject *source, GAsyncResult *result,
     if (reply)
         g_variant_unref(reply);
     g_clear_error(&err);
+}
+
+/* ---- remembered device reconnects ---------------------------------- */
+
+typedef struct {
+    BtAsyncOp base;
+    char path[128];
+} BtAutoConnectOp;
+
+static int bt_auto_index(App *a, const char *adapter, const char *mac)
+{
+    if (!adapter || !adapter[0] || !mac || !mac[0])
+        return -1;
+    for (int i = 0; i < a->bt_auto_count; i++) {
+        if (!g_ascii_strcasecmp(a->bt_auto[i].adapter, adapter) &&
+            !g_ascii_strcasecmp(a->bt_auto[i].mac, mac))
+            return i;
+    }
+    return -1;
+}
+
+static void bt_auto_add(App *a, const char *adapter, const char *mac)
+{
+    if (bt_auto_index(a, adapter, mac) >= 0)
+        return;
+    if (a->bt_auto_count >= MAX_BT_AUTO)
+        return;
+    snprintf(a->bt_auto[a->bt_auto_count].adapter,
+             sizeof a->bt_auto[0].adapter, "%s", adapter ? adapter : "");
+    snprintf(a->bt_auto[a->bt_auto_count].mac,
+             sizeof a->bt_auto[0].mac, "%s", mac ? mac : "");
+    a->bt_auto_count++;
+    state_save(a);
+    a->bt_auto_at = mono_sec() + 1.0;
+}
+
+static void bt_auto_remove(App *a, const char *adapter, const char *mac)
+{
+    int idx = bt_auto_index(a, adapter, mac);
+    if (idx < 0)
+        return;
+    memmove(&a->bt_auto[idx], &a->bt_auto[idx + 1],
+            sizeof(BtAuto) * (size_t)(a->bt_auto_count - idx - 1));
+    a->bt_auto_count--;
+    memset(&a->bt_auto[a->bt_auto_count], 0, sizeof(BtAuto));
+    state_save(a);
+    if (a->bt_auto_count == 0)
+        a->bt_auto_at = 0.0;
+}
+
+/* Auto-connect is deliberately quiet: no footer message or row action. It is
+ * a background retry for devices this panel was told to remember. */
+static void bt_auto_connect_cb(GObject *source, GAsyncResult *result,
+                               gpointer data)
+{
+    BtAutoConnectOp *op = data;
+    GError *err = NULL;
+    GVariant *reply = source ? g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err) : NULL;
+    if (reply)
+        g_variant_unref(reply);
+    g_clear_error(&err);
+
+    /* Shutdown detaches tracked ops before cancelling, so a late reply frees
+     * itself without touching the stack App. */
+    if (!op->base.a) {
+        g_free(op);
+        return;
+    }
+    App *a = op->base.a;
+    bt_async_untrack(a, &op->base);
+    g_free(op);
+}
+
+static void bt_auto_connect_path(App *a, const char *path)
+{
+    BtAutoConnectOp *op = g_new0(BtAutoConnectOp, 1);
+    op->base.a = a;
+    snprintf(op->path, sizeof op->path, "%s", path);
+    bt_async_track(a, &op->base);
+    g_dbus_connection_call(a->bt_bus, BLUEZ_SERVICE, op->path,
+                           BLUEZ_DEVICE_IFACE, "Connect", NULL, NULL,
+                           G_DBUS_CALL_FLAGS_NONE,
+                           BT_AUTO_CONNECT_TIMEOUT_MS,
+                           a->bt_cancel, bt_auto_connect_cb, op);
+}
+
+static void bt_auto_run(App *a, int adopt)
+{
+    if (!adopt && a->bt_auto_count == 0) {
+        a->bt_auto_at = 0.0;
+        return;
+    }
+    if (!a->bt_bus || !a->ui.allow_mutation || a->bt_op ||
+        a->ui.pair_open || a->ui.connect_open ||
+        a->ui.wifi_action_kind != WIFI_ACTION_NONE) {
+        a->bt_auto_at = mono_sec() + 5.0;
+        return;
+    }
+
+    GError *err = NULL;
+    GVariant *result = g_dbus_connection_call_sync(
+        a->bt_bus, BLUEZ_SERVICE, BLUEZ_ROOT_PATH,
+        BLUEZ_OBJECT_MANAGER_IFACE, "GetManagedObjects", NULL,
+        G_VARIANT_TYPE(BLUEZ_MANAGED_OBJECTS_TYPE),
+        G_DBUS_CALL_FLAGS_NONE, BT_STATE_TIMEOUT_MS, a->bt_cancel, &err);
+    if (err) {
+        g_clear_error(&err);
+        a->bt_auto_at = mono_sec() + BT_AUTO_INTERVAL_SEC;
+        return;
+    }
+    if (!result) {
+        a->bt_auto_at = mono_sec() + BT_AUTO_INTERVAL_SEC;
+        return;
+    }
+
+    char adapter_paths[MAX_BT_ADAPTERS][128];
+    char adapter_addrs[MAX_BT_ADAPTERS][24];
+    int adapter_powered[MAX_BT_ADAPTERS];
+    int adapter_count = 0;
+
+    GVariantIter *objects = NULL;
+    const char *path;
+    GVariantIter *ifaces;
+    g_variant_get(result, BLUEZ_MANAGED_OBJECTS_TYPE, &objects);
+    while (g_variant_iter_next(objects, "{&oa{sa{sv}}}", &path, &ifaces)) {
+        const char *iface;
+        GVariant *props;
+        while (g_variant_iter_next(ifaces, "{&s@a{sv}}", &iface, &props)) {
+            if (!g_strcmp0(iface, BLUEZ_ADAPTER_IFACE) &&
+                adapter_count < MAX_BT_ADAPTERS) {
+                const char *addr = NULL;
+                gboolean powered = FALSE;
+                g_variant_lookup(props, "Address", "&s", &addr);
+                g_variant_lookup(props, "Powered", "b", &powered);
+                snprintf(adapter_paths[adapter_count],
+                         sizeof adapter_paths[0], "%s", path);
+                snprintf(adapter_addrs[adapter_count],
+                         sizeof adapter_addrs[0], "%s", addr ? addr : "");
+                adapter_powered[adapter_count] = powered ? 1 : 0;
+                adapter_count++;
+            }
+            g_variant_unref(props);
+        }
+        g_variant_iter_free(ifaces);
+    }
+    g_variant_iter_free(objects);
+
+    int attempted[MAX_BT_AUTO];
+    memset(attempted, 0, sizeof attempted);
+
+    objects = NULL;
+    g_variant_get(result, BLUEZ_MANAGED_OBJECTS_TYPE, &objects);
+    while (g_variant_iter_next(objects, "{&oa{sa{sv}}}", &path, &ifaces)) {
+        const char *iface;
+        GVariant *props;
+        while (g_variant_iter_next(ifaces, "{&s@a{sv}}", &iface, &props)) {
+            if (!g_strcmp0(iface, BLUEZ_DEVICE_IFACE)) {
+                const char *adapter_path = NULL;
+                const char *addr = NULL;
+                gboolean paired = FALSE, trusted = FALSE;
+                gboolean connected = FALSE;
+                g_variant_lookup(props, "Adapter", "&o", &adapter_path);
+                g_variant_lookup(props, "Address", "&s", &addr);
+                g_variant_lookup(props, "Paired", "b", &paired);
+                g_variant_lookup(props, "Trusted", "b", &trusted);
+                g_variant_lookup(props, "Connected", "b", &connected);
+
+                int ai = -1;
+                for (int i = 0; i < adapter_count; i++) {
+                    if (!g_strcmp0(adapter_paths[i], adapter_path)) {
+                        ai = i;
+                        break;
+                    }
+                }
+                int idx = ai < 0 ? -1 :
+                          bt_auto_index(a, adapter_addrs[ai], addr);
+                if (adopt) {
+                    /* One-time upgrade for devices that were already trusted
+                     * before this feature existed. */
+                    if (ai >= 0 && adapter_addrs[ai][0] && paired && trusted)
+                        bt_auto_add(a, adapter_addrs[ai], addr);
+                } else if (idx >= 0 && !connected && !attempted[idx] &&
+                           adapter_powered[ai] && paired && trusted) {
+                    attempted[idx] = 1;
+                    bt_auto_connect_path(a, path);
+                }
+            }
+            g_variant_unref(props);
+        }
+        g_variant_iter_free(ifaces);
+    }
+    g_variant_iter_free(objects);
+    g_variant_unref(result);
+
+    if (adopt) {
+        a->bt_auto_migrated = 1;
+        state_save(a);
+        a->bt_auto_at = mono_sec() + 2.0;
+        return;
+    }
+    a->bt_auto_at = mono_sec() + BT_AUTO_INTERVAL_SEC;
 }
 
 /* One helper for every BlueZ Properties.Set call. */
@@ -3728,12 +3976,16 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
                 ac < MAX_BT_ADAPTERS) {
                 BtAdapter *ad = &adapters[ac++];
                 const char *name = NULL;
+                const char *address = NULL;
                 gboolean powered = FALSE, discoverable = FALSE;
                 gboolean discovering = FALSE;
                 snprintf(ad->path, sizeof ad->path, "%s", path);
                 const char *slash = strrchr(path, '/');
                 if (slash && slash[1])
                     snprintf(ad->id, sizeof ad->id, "%s", slash + 1);
+                g_variant_lookup(props, "Address", "&s", &address);
+                snprintf(ad->address, sizeof ad->address, "%s",
+                         address ? address : "");
                 g_variant_lookup(props, "Powered", "b", &powered);
                 g_variant_lookup(props, "Discoverable", "b", &discoverable);
                 g_variant_lookup(props, "Discovering", "b", &discovering);
@@ -3846,6 +4098,9 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
                                 snprintf(d->path, sizeof d->path, "%s", path);
                                 snprintf(d->adapter_path,
                                          sizeof d->adapter_path, "%s", sel_path);
+                                snprintf(d->adapter_address,
+                                         sizeof d->adapter_address, "%s",
+                                         u->adapters[sel].address);
                                 d->kind = guess_kind(d->name);
                                 if (d->kind == DEV_GENERIC)
                                     d->kind = guess_kind_icon(icon);
@@ -3871,6 +4126,9 @@ static void read_bt(Ui *u, GDBusConnection *bus, GCancellable *cancel)
                         snprintf(d->path, sizeof d->path, "%s", path);
                         snprintf(d->adapter_path, sizeof d->adapter_path,
                                  "%s", sel_path);
+                        snprintf(d->adapter_address,
+                                 sizeof d->adapter_address, "%s",
+                                 u->adapters[sel].address);
                         d->kind = guess_kind(d->name);
                         if (d->kind == DEV_GENERIC)
                             d->kind = guess_kind_icon(icon);
@@ -4096,6 +4354,8 @@ static void bt_signal_cb(GDBusConnection *bus, const char *sender,
         /* BlueZ restarted: re-register our pairing agent. */
         bt_agent_unregister(a);
         bt_agent_register(a);
+        if (a->bt_auto_count > 0 || !a->bt_auto_migrated)
+            a->bt_auto_at = mono_sec() + 2.0;
     }
 
     if (!bt_params_matter(signal, params))
@@ -4144,6 +4404,16 @@ static void bt_finish_op(BtOp *op, int ok, const char *detail)
         a->bt_op = NULL;
     if (a->bt_pending > 0)
         a->bt_pending--;
+
+    if (ok && kind != BT_OP_POWER) {
+        /* Remember devices this panel successfully pairs, trusts, or connects.
+         * An explicit disconnect/forget is the opt-out. */
+        if ((kind == BT_ACTION_CONNECT && !op->from_found) ||
+            kind == BT_ACTION_TRUST)
+            bt_auto_add(a, op->adapter_address, op->mac);
+        else if (kind == BT_ACTION_DISCONNECT || kind == BT_ACTION_FORGET)
+            bt_auto_remove(a, op->adapter_address, op->mac);
+    }
 
     if (kind == BT_OP_POWER) {
         if (!ok) {
@@ -4318,6 +4588,12 @@ static void bt_action_cb(GObject *source, GAsyncResult *result, gpointer data)
         bt_finish_op(op, 0, "");
         return;
     }
+
+    /* The Trust phase means Pair itself already succeeded. Remember the device
+     * even if the final Connect call fails; the retry loop can connect it later. */
+    if (!msg[0] && op->kind == BT_ACTION_PAIR &&
+        op->pair_phase == BT_PAIR_PHASE_TRUST)
+        bt_auto_add(op->a, op->adapter_address, op->mac);
 
     if (!msg[0] && op->kind == BT_ACTION_PAIR && op->from_found &&
         bt_pair_next_phase(op->a, op))
@@ -4832,6 +5108,9 @@ static void start_bt_action(App *a, int kind, int row)
      * parent adapter instead of assuming the currently selected one. */
     snprintf(op->adapter_path, sizeof op->adapter_path, "%s",
              d->adapter_path[0] ? d->adapter_path : u->bt_adapter_path);
+    snprintf(op->adapter_address, sizeof op->adapter_address, "%s",
+             d->adapter_address[0] ? d->adapter_address :
+             (u->adapter_sel >= 0 ? u->adapters[u->adapter_sel].address : ""));
     op->from_found = found ? 1 : 0;
     op->pair_phase = BT_PAIR_PHASE_PAIR;
     a->bt_op = op;
@@ -8607,6 +8886,8 @@ int main(int argc, char **argv)
     a.t0 = mono_sec();
     a.last_anim_step = a.t0;
     a.last_draw = 0.0;
+    if (a.bt_auto_count > 0 || !a.bt_auto_migrated)
+        a.bt_auto_at = a.t0 + 2.0;
     mark_dirty(&a);
     int prev_animating = 0;
 
@@ -8650,6 +8931,9 @@ int main(int argc, char **argv)
             a.resync_at = 0.0;
             mark_dirty(&a);
         }
+
+        if (a.bt_auto_at > 0.0 && now >= a.bt_auto_at)
+            bt_auto_run(&a, !a.bt_auto_migrated);
 
         int k_animating =
             fabs(a.ui.wifi_k - (a.ui.wifi_on ? 1.0 : 0.0)) > 0.003 ||
@@ -8734,6 +9018,12 @@ int main(int argc, char **argv)
         }
         if (a.bt_refresh_at > 0.0) {
             double wait = a.bt_refresh_at - mono_sec();
+            if (wait < 0.0) wait = 0.0;
+            int rt = (int)(wait * 1000.0) + 1;
+            if (rt < timeout) timeout = rt;
+        }
+        if (a.bt_auto_at > 0.0) {
+            double wait = a.bt_auto_at - mono_sec();
             if (wait < 0.0) wait = 0.0;
             int rt = (int)(wait * 1000.0) + 1;
             if (rt < timeout) timeout = rt;
