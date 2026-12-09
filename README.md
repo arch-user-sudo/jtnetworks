@@ -82,6 +82,7 @@ jtnetworksctl accent '#748382'
 jtnetworksctl '#748382'      # shorthand
 jtnetworksctl rainbow        # toggle colour cycling
 jtnetworksctl rainbow on     # or: off / toggle
+jtnetworksctl fonts          # re-read /etc/jt/fonts.conf
 jtnetworksctl quit
 ```
 

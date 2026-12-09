@@ -9,6 +9,7 @@
  *   ./jtnetworks rainbow    (cycle accent colours, or --rainbow)
  *   ./jtnetworksctl accent '#748382'   (change accent while running)
  *   ./jtnetworksctl rainbow [on|off|toggle]   (toggle if omitted)
+ *   ./jtnetworksctl fonts   (re-read /etc/jt/fonts.conf while running)
  *
  * Controls:
  *   Tab / Left / Right   switch between Wi-Fi and Bluetooth
@@ -60,6 +61,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -189,7 +191,9 @@ static double WIN_H = WIN_H_DESIGN;
 #define BT_PICKER_ITEM_H 34.0
 #define BT_PICKER_PAD 5.0
 
-#define FONT_FAMILY "Liberation"
+#define FONT_FAMILY_DEFAULT "Liberation"
+/* Shared interface font, read from /etc/jt/fonts.conf (written by jtsettings). */
+static char g_font_family[128] = FONT_FAMILY_DEFAULT;
 
 #define C_BG        0x030303
 #define C_BG_TOP    0x090A0B
@@ -547,7 +551,7 @@ static void font_apply(PangoLayout *l, double size, int weight)
 
     if (!fd) {
         fd = pango_font_description_new();
-        pango_font_description_set_family(fd, FONT_FAMILY);
+        pango_font_description_set_family(fd, g_font_family);
         pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
         pango_font_description_set_weight(fd, (PangoWeight)weight);
 
@@ -563,6 +567,61 @@ static void font_apply(PangoLayout *l, double size, int weight)
     pango_layout_set_font_description(l, fd);
     if (transient)
         pango_font_description_free(fd);
+}
+
+static void font_cache_clear(void)
+{
+    for (int i = 0; i < g_font_count; i++)
+        pango_font_description_free(g_fonts[i].fd);
+    g_font_count = 0;
+}
+
+/* Shared, world-writable interface font written by jtsettings. Accepts
+ * "font=", "font_family=" or a bare family name. Returns 1 when a family was
+ * found and applied. */
+#define FONTS_SYSTEM_CONF "/etc/jt/fonts.conf"
+
+static int fonts_config_load(void)
+{
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "r");
+    if (!f) return 0;
+
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *end = s + strlen(s);
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t')) {
+            *--end = '\0';
+        }
+        if (!*s || *s == '#') continue;
+
+        char *eq = strchr(s, '=');
+        char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = s;
+            value = eq + 1;
+            char *key_end = key + strlen(key);
+            while (key_end > key && (key_end[-1] == ' ' ||
+                                     key_end[-1] == '\t')) {
+                *--key_end = '\0';
+            }
+            while (*value == ' ' || *value == '\t') value++;
+        }
+        if (!*value) continue;
+        if (!*key || !strcasecmp(key, "font") ||
+            !strcasecmp(key, "font_family")) {
+            snprintf(g_font_family, sizeof g_font_family, "%s", value);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 static PangoLayout *layout_make(cairo_t *cr, const char *text,
@@ -8336,6 +8395,16 @@ ctl_handle_line(App *a, char *line)
         return;
     }
 
+    if (!strcmp(line, "fonts")) {
+        char old[sizeof(g_font_family)];
+        snprintf(old, sizeof old, "%s", g_font_family);
+        if (fonts_config_load() && strcmp(old, g_font_family) != 0) {
+            font_cache_clear();
+            mark_dirty(a);
+        }
+        return;
+    }
+
     if (!strncmp(line, "rainbow", 7) &&
         (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
         const char *arg = line + 7;
@@ -8758,6 +8827,7 @@ int main(int argc, char **argv)
     /* Must run before any cairo/Pango font lookup so glyphs are not
      * antialiased even when the host fontconfig enables it globally. */
     disable_font_antialiasing();
+    (void)fonts_config_load();
 
     if (!accent_cli(&argc, argv))
         return 2;
@@ -8774,6 +8844,7 @@ int main(int argc, char **argv)
                "          Bluetooth rows: connect, disconnect, forget\n"
                "live accent: jtnetworksctl accent '#RRGGBB'\n"
                 "             jtnetworksctl rainbow [on|off|toggle]\n"
+               "live font:   jtnetworksctl fonts\n"
                "requires a Wayland compositor supporting xdg-shell\n", argv[0]);
         return 0;
     }
