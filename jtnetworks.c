@@ -2838,6 +2838,69 @@ static void paint_bt_tab(cairo_t *cr, Ui *u)
     paint_bt_picker(cr, u);
 }
 
+/* Tab crossfade cache. During a tab switch both tab bodies are static except
+ * for their slide offset and alpha, but the old path re-drew both of them into
+ * fresh full-window cairo groups on every frame. Render each body once into a
+ * device-pixel surface and composite those instead. mark_dirty() (any content
+ * change) bumps g_tab_epoch, so a cached frame is never shown stale. */
+static cairo_surface_t *g_tab_cache[2];
+static int g_tab_cache_valid;
+static unsigned g_tab_cache_epoch;
+static unsigned g_tab_epoch = 1;
+static double g_tab_cache_scale;
+
+static void tab_cache_clear(void)
+{
+    if (!g_tab_cache_valid) return;
+    for (int i = 0; i < 2; i++) {
+        if (g_tab_cache[i]) cairo_surface_destroy(g_tab_cache[i]);
+        g_tab_cache[i] = NULL;
+    }
+    g_tab_cache_valid = 0;
+}
+
+/* Render one tab body into a surface covering exactly the crossfade clip
+ * rect, with the same user-space transform the window uses. */
+static cairo_surface_t *tab_cache_render(Ui *u, int which, double scale)
+{
+    double x0 = CONTENT_X - 10.0, y0 = HERO_Y - 10.0;
+    double w = CONTENT_W + 20.0, h = WIN_H - HERO_Y - 36.0;
+    if (w <= 0.0 || h <= 0.0) return NULL;
+    int pw = (int)ceil(w * scale), ph = (int)ceil(h * scale);
+    if (pw <= 0 || ph <= 0) return NULL;
+    cairo_surface_t *s =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(s);
+        return NULL;
+    }
+    cairo_t *c = cairo_create(s);
+    cairo_set_operator(c, CAIRO_OPERATOR_OVER);
+    cairo_scale(c, scale, scale);
+    cairo_translate(c, -x0, -y0);
+    if (which == 0)
+        paint_wifi_tab(c, u);
+    else
+        paint_bt_tab(c, u);
+    cairo_destroy(c);
+    return s;
+}
+
+static void tab_cache_blit(cairo_t *cr, cairo_surface_t *s, double scale,
+                           double dx, double alpha)
+{
+    if (!s || alpha <= 0.0) return;
+    cairo_save(cr);
+    cairo_rectangle(cr, CONTENT_X - 10.0, HERO_Y - 10.0,
+                    CONTENT_W + 20.0, WIN_H - HERO_Y - 36.0);
+    cairo_clip(cr);
+    cairo_translate(cr, CONTENT_X - 10.0 + dx, HERO_Y - 10.0);
+    cairo_scale(cr, 1.0 / scale, 1.0 / scale);
+    cairo_set_source_surface(cr, s, 0, 0);
+    cairo_paint_with_alpha(cr, alpha);
+    cairo_restore(cr);
+}
+
 static void paint_content(cairo_t *cr, Ui *u)
 {
     paint_window_base(cr, u);
@@ -2845,26 +2908,33 @@ static void paint_content(cairo_t *cr, Ui *u)
     paint_header(cr, u);
 
     double mix = clampd(u->tab_mix, 0.0, 1.0);
-    cairo_save(cr);
-    cairo_rectangle(cr, CONTENT_X - 10.0, HERO_Y - 10.0,
-                    CONTENT_W + 20.0, WIN_H - HERO_Y - 36.0);
-    cairo_clip(cr);
-
-    if (mix < 0.999) {
-        cairo_push_group(cr);
-        cairo_translate(cr, -10.0 * mix, 0.0);
-        paint_wifi_tab(cr, u);
-        cairo_pop_group_to_source(cr);
-        cairo_paint_with_alpha(cr, 1.0 - mix);
+    if (mix > 0.001 && mix < 0.999) {
+        cairo_matrix_t mat;
+        cairo_get_matrix(cr, &mat);
+        double scale = mat.xx > 0.0 ? mat.xx : 1.0;
+        if (!g_tab_cache_valid || g_tab_cache_epoch != g_tab_epoch ||
+            g_tab_cache_scale != scale) {
+            tab_cache_clear();
+            g_tab_cache[0] = tab_cache_render(u, 0, scale);
+            g_tab_cache[1] = tab_cache_render(u, 1, scale);
+            g_tab_cache_epoch = g_tab_epoch;
+            g_tab_cache_scale = scale;
+            g_tab_cache_valid = 1;
+        }
+        tab_cache_blit(cr, g_tab_cache[0], scale, -10.0 * mix, 1.0 - mix);
+        tab_cache_blit(cr, g_tab_cache[1], scale, 10.0 * (1.0 - mix), mix);
+    } else {
+        tab_cache_clear();
+        cairo_save(cr);
+        cairo_rectangle(cr, CONTENT_X - 10.0, HERO_Y - 10.0,
+                        CONTENT_W + 20.0, WIN_H - HERO_Y - 36.0);
+        cairo_clip(cr);
+        if (mix < 0.999)
+            paint_wifi_tab(cr, u);
+        else
+            paint_bt_tab(cr, u);
+        cairo_restore(cr);
     }
-    if (mix > 0.001) {
-        cairo_push_group(cr);
-        cairo_translate(cr, 10.0 * (1.0 - mix), 0.0);
-        paint_bt_tab(cr, u);
-        cairo_pop_group_to_source(cr);
-        cairo_paint_with_alpha(cr, mix);
-    }
-    cairo_restore(cr);
 
     paint_footer(cr, u);
     paint_connect_modal(cr, u);
@@ -3595,6 +3665,7 @@ static void mark_dirty(App *a)
 {
     a->dirty = 1;
     a->base_valid = 0;
+    g_tab_epoch++;   /* drop any cached tab-crossfade frame */
 }
 
 static int update_hover(App *a);
