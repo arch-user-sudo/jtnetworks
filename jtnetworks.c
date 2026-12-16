@@ -784,6 +784,9 @@ typedef struct {
     double deco_t;  /* decorative animation clock */
 
     int ambient_skip; /* omit animated decoration while caching the base */
+    int base_skip_list; /* omit the list rows while caching the base: they
+                         * are redrawn over the cached frame every paint so
+                         * scrolling can reuse it */
 
     int wifi_on;
     int bt_on;
@@ -2126,8 +2129,18 @@ static void list_scroll_by(Ui *u, double rows)
 }
 
 /* Thin scrollbar on the right edge of the list viewport. */
+/* Sub-pixel snap for scroll offsets. Rows are drawn on a 1/4 px grid: small
+ * enough that the motion reads as continuous, large enough that text origins
+ * stay on a stable grid instead of landing on arbitrary fractions. */
+#define SCROLL_SNAP_PX 0.25
+static double scroll_snap_val(double v)
+{
+    return floor(v / SCROLL_SNAP_PX + 0.5) * SCROLL_SNAP_PX;
+}
+
 static void paint_list_scrollbar(cairo_t *cr, Ui *u)
 {
+    if (u->base_skip_list) return;
     double content = list_item_count(u) * ROW_STRIDE - ROW_GAP;
     if (content <= LIST_VIEW_H)
         return;
@@ -2141,7 +2154,8 @@ static void paint_list_scrollbar(cairo_t *cr, Ui *u)
     if (thumb_h < 20.0)
         thumb_h = 20.0;
     double max = content - LIST_VIEW_H;
-    double frac = max > 0.0 ? clampd(u->list_scroll / max, 0.0, 1.0) : 0.0;
+    double frac = max > 0.0
+        ? clampd(scroll_snap_val(u->list_scroll) / max, 0.0, 1.0) : 0.0;
     double y = LIST_Y + frac * (LIST_VIEW_H - thumb_h);
     rounded_rect(cr, x, y, 3.0, thumb_h, 1.5);
     rgba(cr, C_ACCENT, 0.48);
@@ -2150,11 +2164,15 @@ static void paint_list_scrollbar(cairo_t *cr, Ui *u)
 
 static void paint_wifi_list(cairo_t *cr, Ui *u)
 {
+    if (u->base_skip_list) return;
     int count = u->net_count;
-    int first = (int)(u->list_scroll / ROW_STRIDE);
+    /* Sub-pixel snapped offset: the ease state stays fractional, rows are
+     * drawn on a quarter-pixel grid, the same rule as the other JT clients. */
+    double scroll = scroll_snap_val(u->list_scroll);
+    int first = (int)(scroll / ROW_STRIDE);
     if (first < 0)
         first = 0;
-    double shift = u->list_scroll - first * ROW_STRIDE;
+    double shift = scroll - first * ROW_STRIDE;
     for (int i = first; i < count && i < first + LIST_VISIBLE_ROWS;
          i++) {
         WifiNet *n = &u->nets[i];
@@ -2260,11 +2278,14 @@ static const char *dev_kind_name(DevKind k)
 
 static void paint_bt_list(cairo_t *cr, Ui *u)
 {
+    if (u->base_skip_list) return;
     int total = u->bt_count + u->bt_found_count;
-    int first = (int)(u->list_scroll / ROW_STRIDE);
+    /* Sub-pixel snapped offset, same rule as the Wi-Fi list above. */
+    double scroll = scroll_snap_val(u->list_scroll);
+    int first = (int)(scroll / ROW_STRIDE);
     if (first < 0)
         first = 0;
-    double shift = u->list_scroll - first * ROW_STRIDE;
+    double shift = scroll - first * ROW_STRIDE;
     for (int i = first;
          i < total && i < first + LIST_VISIBLE_ROWS; i++) {
         int found = i >= u->bt_count;
@@ -2836,6 +2857,24 @@ static void paint_bt_tab(cairo_t *cr, Ui *u)
         paint_bt_adapter_card(cr, u);
     }
     paint_bt_picker(cr, u);
+}
+
+/* List rows (and their scrollbar) drawn over the cached base. The base
+ * deliberately omits them (base_skip_list) so a scroll only repaints this
+ * region instead of the whole window. Skipped while a modal covers the
+ * list: the base already contains the modal and nothing here would show. */
+static void paint_list_overlay(cairo_t *cr, Ui *u)
+{
+    if (u->connect_open || u->pair_open || u->bt_picker_open) return;
+    cairo_save(cr);
+    cairo_rectangle(cr, CONTENT_X, LIST_Y, LIST_W, LIST_VIEW_H);
+    cairo_clip(cr);
+    if (u->tab == TAB_WIFI)
+        paint_wifi_list(cr, u);
+    else
+        paint_bt_list(cr, u);
+    cairo_restore(cr);
+    paint_list_scrollbar(cr, u);
 }
 
 /* Tab crossfade cache. During a tab switch both tab bodies are static except
@@ -6437,7 +6476,9 @@ static int build_base_cache(App *a, int w, int h)
     cairo_scale(cr, a->scale, a->scale);
 
     a->ui.ambient_skip = 1;
+    a->ui.base_skip_list = 1;
     paint_content(cr, &a->ui);
+    a->ui.base_skip_list = 0;
     a->ui.ambient_skip = 0;
 
     cairo_destroy(cr);
@@ -6569,6 +6610,9 @@ static int app_draw(App *a, int use_cache)
         cairo_clip(cr);
         if (!a->ui.connect_open && !a->ui.pair_open)
             paint_ambient_excluding_picker(cr, a);
+        /* Rows are not in the base (see paint_list_overlay): draw them over
+         * the cached frame so scrolling reuses the cache. */
+        paint_list_overlay(cr, &a->ui);
         cairo_restore(cr);
     } else {
         a->base_valid = 0;
@@ -9219,9 +9263,10 @@ int main(int argc, char **argv)
         }
         int animating = k_animating || tab_animating ||
                         spinner_animating || scroll_animating || rainbow_mode;
-        /* List rows live in the cached base frame, so scrolling must
-         * repaint the whole content instead of overlaying the cache. */
-        int use_cache = !(k_animating || tab_animating || scroll_animating);
+        /* The list is redrawn over the base every paint (paint_list_overlay),
+         * so scrolling can keep using it; only animations that move cached
+         * chrome (toggle knob, tab crossfade) force a full repaint. */
+        int use_cache = !(k_animating || tab_animating);
 
         if (prev_animating && !animating)
             mark_dirty(&a);
