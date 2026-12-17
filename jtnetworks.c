@@ -520,10 +520,12 @@ static void disable_font_antialiasing(void)
  * surface, so every glyph renders without antialiasing. */
 static void font_antialias_off(PangoLayout *layout)
 {
-    cairo_font_options_t *opts = cairo_font_options_create();
-    cairo_font_options_set_antialias(opts, CAIRO_ANTIALIAS_NONE);
+    static cairo_font_options_t *opts;
+    if (!opts) {
+        opts = cairo_font_options_create();
+        cairo_font_options_set_antialias(opts, CAIRO_ANTIALIAS_NONE);
+    }
     pango_cairo_context_set_font_options(pango_layout_get_context(layout), opts);
-    cairo_font_options_destroy(opts);
 }
 
 enum { ALIGN_LEFT, ALIGN_CENTER, ALIGN_RIGHT };
@@ -809,8 +811,7 @@ typedef struct {
     int wifi_scanning;      /* an NM scan request is in flight */
     double wifi_scan_anim_until;  /* keep the spinner up at least this long */
 
-    double list_scroll;           /* animated list offset, in pixels */
-    double list_scroll_target;    /* where wheel/touch input wants it */
+    double list_scroll;           /* list offset, in pixels */
 
     int wifi_action_kind;   /* 0 none, 1 disconnect, 2 forget, 3 activate */
     int wifi_action_row;
@@ -1991,14 +1992,12 @@ static void row_shell(cairo_t *cr, Ui *u, double y, int connected,
     if (connected) {
         rgba(cr, C_ACCENT, 0.045 + (hover ? 0.018 : 0.0));
         cairo_fill_preserve(cr);
-        rounded_rect(cr, CONTENT_X, y, LIST_W, ROW_H, 10.0);
         cairo_set_line_width(cr, 1.0);
         rgba(cr, C_ACCENT, hover ? 0.38 : 0.26);
         cairo_stroke(cr);
     } else {
         rgba(cr, hover ? C_CARD_HI : C_CARD, hover ? 0.96 : 0.72);
         cairo_fill_preserve(cr);
-        rounded_rect(cr, CONTENT_X, y, LIST_W, ROW_H, 10.0);
         cairo_set_line_width(cr, 1.0);
         rgba(cr, C_BORDER, hover ? 0.62 : 0.34);
         cairo_stroke(cr);
@@ -2124,8 +2123,8 @@ static double list_max_scroll(const Ui *u)
 
 static void list_scroll_by(Ui *u, double rows)
 {
-    u->list_scroll_target = clampd(u->list_scroll_target + rows * ROW_STRIDE,
-                                   0.0, list_max_scroll(u));
+    u->list_scroll = clampd(u->list_scroll + rows * ROW_STRIDE,
+                            0.0, list_max_scroll(u));
 }
 
 /* Thin scrollbar on the right edge of the list viewport. */
@@ -2166,8 +2165,9 @@ static void paint_wifi_list(cairo_t *cr, Ui *u)
 {
     if (u->base_skip_list) return;
     int count = u->net_count;
-    /* Sub-pixel snapped offset: the ease state stays fractional, rows are
-     * drawn on a quarter-pixel grid, the same rule as the other JT clients. */
+    /* Sub-pixel snapped offset: the scroll position stays fractional, rows
+     * are drawn on a quarter-pixel grid, the same rule as the other JT
+     * clients. */
     double scroll = scroll_snap_val(u->list_scroll);
     int first = (int)(scroll / ROW_STRIDE);
     if (first < 0)
@@ -2198,12 +2198,11 @@ static void paint_wifi_list(cairo_t *cr, Ui *u)
         } else {
             sec = "Open network";
         }
-        text_draw(cr, sec, 8.4, 400, C_DIM, 0.62,
-                  CONTENT_X + 52.0, y + 29.0, ALIGN_LEFT, 0.15);
+        double sec_w = text_draw(cr, sec, 8.4, 400, C_DIM, 0.62,
+                                 CONTENT_X + 52.0, y + 29.0, ALIGN_LEFT, 0.15);
         if (n->saved && !n->connected) {
-            double sw = text_width(cr, sec, 8.4, 400, 0.15);
             text_draw(cr, "·  CONNECTED BEFORE", 7.2, 600, C_ACCENT, 0.80,
-                      CONTENT_X + 52.0 + sw + 5.0, y + 29.0,
+                      CONTENT_X + 52.0 + sec_w + 5.0, y + 29.0,
                       ALIGN_LEFT, 0.7);
         }
 
@@ -5275,7 +5274,6 @@ static void select_bt_adapter(App *a, int idx)
     u->bt_found_hold_until = 0.0;
     u->bt_found_count = 0;
     u->list_scroll = 0.0;
-    u->list_scroll_target = 0.0;
     u->bt_action_kind = BT_ACTION_NONE;
     u->bt_action_row = -1;
     u->bt_msg[0] = 0;
@@ -6469,10 +6467,6 @@ static int build_base_cache(App *a, int w, int h)
     }
 
     cairo_t *cr = cairo_create(a->base);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, R_(C_BG), G_(C_BG), B_(C_BG), 1.0);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, a->scale, a->scale);
 
     a->ui.ambient_skip = 1;
@@ -6586,10 +6580,6 @@ static int app_draw(App *a, int use_cache)
     }
 
     cairo_t *cr = cairo_create(surf);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, R_(C_BG), G_(C_BG), B_(C_BG), 1.0);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     if (use_cache && settled) {
         if (!a->base_valid || a->base_w != w || a->base_h != h) {
@@ -6600,9 +6590,12 @@ static int app_draw(App *a, int use_cache)
             }
         }
 
-        /* The cache is already at device resolution. */
+        /* The base is opaque and covers the whole window, so copy it in
+         * with SOURCE instead of blending over a cleared background. */
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
         cairo_set_source_surface(cr, a->base, 0, 0);
         cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         cairo_scale(cr, a->scale, a->scale);
 
         cairo_save(cr);
@@ -7898,7 +7891,6 @@ static void switch_tab(App *a, int tab)
     a->ui.tab = tab;
     a->ui.hover_row = -1;
     a->ui.list_scroll = 0.0;
-    a->ui.list_scroll_target = 0.0;
     update_hover(a);
     update_cursor(a);
     mark_dirty(a);
@@ -8111,7 +8103,7 @@ static void pointer_axis(void *data, struct wl_pointer *pointer,
 
     double v = wl_fixed_to_double(value);
     /* Wheel notches arrive as ~10-15 or ~120; touchpads send small
-     * fractional deltas.  Normalize both to rows before easing. */
+     * fractional deltas.  Normalize both to rows. */
     if (fabs(v) >= 100.0)
         v /= 120.0;
     else
@@ -9048,13 +9040,7 @@ static void ui_step(Ui *u, double dt)
     if (fabs(u->tab_mix - (u->tab == TAB_BLUETOOTH ? 1.0 : 0.0)) < 0.001)
         u->tab_mix = u->tab == TAB_BLUETOOTH ? 1.0 : 0.0;
 
-    double maxs = list_max_scroll(u);
-    u->list_scroll_target = clampd(u->list_scroll_target, 0.0, maxs);
-    u->list_scroll = clampd(
-        approach(u->list_scroll, u->list_scroll_target, dt, 16.0),
-        0.0, maxs);
-    if (fabs(u->list_scroll_target - u->list_scroll) < 0.1)
-        u->list_scroll = u->list_scroll_target;
+    u->list_scroll = clampd(u->list_scroll, 0.0, list_max_scroll(u));
 }
 
 int main(int argc, char **argv)
@@ -9255,14 +9241,8 @@ int main(int argc, char **argv)
              a.keyboard_focused) ||
             (a.ui.pair_open && pair_wants_entry(a.ui.pair_kind) &&
              a.keyboard_focused);
-        int scroll_animating =
-            fabs(a.ui.list_scroll_target - a.ui.list_scroll) > 0.1;
-        if (scroll_animating) {
-            update_hover(&a);
-            update_cursor(&a);
-        }
         int animating = k_animating || tab_animating ||
-                        spinner_animating || scroll_animating || rainbow_mode;
+                        spinner_animating || rainbow_mode;
         /* The list is redrawn over the base every paint (paint_list_overlay),
          * so scrolling can keep using it; only animations that move cached
          * chrome (toggle knob, tab crossfade) force a full repaint. */
@@ -9277,7 +9257,7 @@ int main(int argc, char **argv)
          * crossfades run at TAB_FPS; other transitions and idle ambient
          * motion are slower. */
         double interval;
-        if (rainbow_mode || scroll_animating || tab_animating)
+        if (rainbow_mode || tab_animating)
             interval = 1.0 / TAB_FPS;
         else if (k_animating || caret_animating)
             interval = 1.0 / 30.0;
